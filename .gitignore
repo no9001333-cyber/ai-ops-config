@@ -1,0 +1,10 @@
+# 작업 데이터·비밀 정보는 올리지 않음
+*.xlsx
+*.xls
+*.dwg
+*.dxf
+*.pdf
+*.csv
+.env
+*token*
+*secret*
