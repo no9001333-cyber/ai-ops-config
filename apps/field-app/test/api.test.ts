@@ -91,6 +91,9 @@ describe('회사와 권한', () => {
     const req = await wrong.call('POST', '/api/auth/request', { email: wrong.email });
     expect((await wrong.call('POST', '/api/auth/verify', { email: wrong.email, code: req.data.devCode, invite: token })).status).toBe(400);
     await new Client('w@co.kr').login(token);
+    // 카톡 안 브라우저 → 사파리 → 홈 화면 앱: 첫 사용 뒤 24시간 안 3번까지
+    await new Client('w@co.kr').login(token);
+    await new Client('w@co.kr').login(token);
     const again = new Client('w@co.kr');
     const req2 = await again.call('POST', '/api/auth/request', { email: again.email });
     expect((await again.call('POST', '/api/auth/verify', { email: again.email, code: req2.data.devCode, invite: token })).status).toBe(400);
@@ -217,6 +220,8 @@ describe('링크 로그인(메일 없이)', () => {
     expect((await w.call('POST', '/api/auth/link', { invite: token, name: '김현장' })).status).toBe(200);
     const me = (await w.call('GET', '/api/me')).data;
     expect(me.org.role).toBe('member');
+    expect((await new Client('z@co.kr').call('POST', '/api/auth/link', { invite: token })).status).toBe(200);
+    expect((await new Client('z@co.kr').call('POST', '/api/auth/link', { invite: token })).status).toBe(200);
     expect((await new Client('z@co.kr').call('POST', '/api/auth/link', { invite: token })).status).toBe(400);
   });
   it('로그인 링크 다시 받기는 등급을 그대로 두고, 내보내면 남은 링크도 무효', async () => {

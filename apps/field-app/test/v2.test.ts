@@ -461,4 +461,19 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
       expect(findSensitive(t).length, t).toBeGreaterThan(0);
     expect(findSensitive('공동현관 호출 1203 눌러 들어감')).toEqual([]);
   });
+  it('10회차: 다른 회사 관리자의 로그인 끊기는 그 회사에만, 여러 회사 소유자의 다른 회사 로그인은 그대로', async () => {
+    const { owner } = await setup('A사');
+    const boss2 = await new Client('chair@co.kr').login();
+    await boss2.call('POST', '/api/orgs', { name: 'B사' });
+    const r = await owner.call('POST', '/api/invites', { email: 'chair@co.kr', role: 'viewer' });
+    const tok = new URL(r.data.link).searchParams.get('invite')!;
+    const inA = await new Client('chair@co.kr').login(tok); // A사 화면 로그인
+    const cid = (await owner.call('GET', '/api/members')).data.members.find((m: any) => m.email === 'chair@co.kr').id;
+    await owner.call('POST', `/api/members/${cid}/logout`);
+    expect((await inA.call('GET', '/api/me')).status).toBe(401);
+    expect((await boss2.call('GET', '/api/me')).status).toBe(200); // B사 화면 로그인은 살아 있음
+    const orgs = (await boss2.call('GET', '/api/me')).data.orgs;
+    const a = orgs.find((o: any) => o.name === 'A사');
+    if (a) expect((await boss2.call('POST', '/api/me/org', { orgId: a.id })).status).toBe(403); // A사로는 못 돌아감
+  });
 });

@@ -100,7 +100,7 @@ async function loginAs(c: C, email: string, name: unknown, invite?: unknown, via
     await c.env.DB.batch([
       c.env.DB.prepare(`INSERT INTO members (org_id,user_id,role,status,created_at) VALUES (?,?,?,'active',?)
         ON CONFLICT(org_id,user_id) DO UPDATE SET role=CASE WHEN members.role='owner' AND members.status='active' THEN 'owner' ELSE excluded.role END, status='active', removed_at=NULL`).bind(inv.org_id, user.id, inv.role, nowIso()),
-      c.env.DB.prepare('UPDATE invites SET used_at=? WHERE token_hash=?').bind(nowIso(), inv.token_hash),
+      c.env.DB.prepare('UPDATE invites SET used_at=COALESCE(used_at, ?), uses=uses+1 WHERE token_hash=?').bind(nowIso(), inv.token_hash),
       ...(inv.title ? [c.env.DB.prepare('UPDATE members SET title=? WHERE org_id=? AND user_id=?').bind(inv.title, inv.org_id, user.id)] : []),
       ...parseJson<string[]>(inv.site_ids, []).map((sid) =>
         c.env.DB.prepare('INSERT OR IGNORE INTO site_members (site_id,user_id,can_approve) VALUES (?,?,0)').bind(sid, user.id)),
@@ -123,7 +123,8 @@ async function loginAs(c: C, email: string, name: unknown, invite?: unknown, via
 
 async function validInvite(c: C, token: unknown) {
   const inv = await c.env.DB.prepare('SELECT * FROM invites WHERE token_hash=?').bind(await sha256(String(token))).first<any>();
-  if (!inv || inv.used_at || Date.parse(inv.expires_at) < Date.now()) throw bad('링크가 만료되었거나 이미 쓰였습니다. 관리자에게 새 링크를 받아 주세요.');
+  const reusable = inv && inv.used_at && (inv.uses ?? 1) < 3 && Date.now() - Date.parse(inv.used_at) < 864e5;
+  if (!inv || (inv.used_at && !reusable) || Date.parse(inv.expires_at) < Date.now()) throw bad('링크가 만료되었거나 이미 쓰였습니다. 관리자에게 새 링크를 받아 주세요.');
   return inv;
 }
 
@@ -174,6 +175,11 @@ app.use('/api/*', async (c, next) => {
   if (!s || Date.parse(s.expires_at) < Date.now()) { deleteCookie(c, COOKIE, { path: '/' }); throw new HttpError(401, '로그인이 필요합니다.'); }
   c.set('me', { id: s.id, email: s.email, name: s.name });
   c.set('sid', s.id_hash);
+  // 매일 쓰는 사람은 로그인이 끊기지 않게: 남은 기간이 15일 아래면 30일로 늘린다
+  if (Date.parse(s.expires_at) - Date.now() < 15 * 864e5) {
+    await c.env.DB.prepare('UPDATE sessions SET expires_at=? WHERE id_hash=?').bind(new Date(Date.now() + SESSION_DAYS * 864e5).toISOString(), s.id_hash).run();
+    setCookie(c, COOKIE, sid, { httpOnly: true, secure: !devMode(c), sameSite: 'Lax', path: '/', maxAge: SESSION_DAYS * 86400 });
+  }
   c.set('scope', s.scope_org ?? null);
   if (s.org_id && (!s.scope_org || s.scope_org === s.org_id)) {
     const m = await c.env.DB.prepare(`SELECT m.role, o.name FROM members m JOIN orgs o ON o.id=m.org_id WHERE m.org_id=? AND m.user_id=? AND m.status='active'`)
@@ -213,6 +219,7 @@ app.post('/api/auth/logout', async (c) => {
   const b = await body(c);
   if (b.endpoint) await c.env.DB.prepare('DELETE FROM push_subs WHERE endpoint_hash=? AND user_id=?').bind(await sha256(String(b.endpoint)), c.get('me').id).run();
   await c.env.DB.prepare('DELETE FROM sessions WHERE id_hash=?').bind(c.get('sid')).run();
+  await c.env.DB.prepare('DELETE FROM handoffs WHERE user_id=?').bind(c.get('me').id).run();
   deleteCookie(c, COOKIE, { path: '/' });
   return c.json({ ok: true });
 });
@@ -835,7 +842,7 @@ app.delete('/api/members/:userId', async (c) => {
     c.env.DB.prepare(`DELETE FROM site_members WHERE user_id=? AND site_id IN (SELECT id FROM sites WHERE org_id=?)`).bind(uid, m.orgId),
     c.env.DB.prepare(`DELETE FROM sessions WHERE user_id=? AND org_id=?`).bind(uid, m.orgId),
     // 아직 안 쓴 초대·로그인 링크도 무효(내보낸 사람이 옛 링크로 다시 들어오지 못하게)
-    c.env.DB.prepare(`DELETE FROM invites WHERE org_id=? AND used_at IS NULL AND email=(SELECT email FROM users WHERE id=?)`).bind(m.orgId, uid),
+    c.env.DB.prepare(`DELETE FROM invites WHERE org_id=? AND email=(SELECT email FROM users WHERE id=?)`).bind(m.orgId, uid),
   ]);
   await audit(c.env, m.orgId, c.get('me').id, 'member.remove', uid);
   return c.json({ ok: true });
@@ -1097,7 +1104,7 @@ app.get('/api/overview', async (c) => {
     const sites = (await c.env.DB.prepare(`SELECT id, name FROM sites WHERE org_id=? AND state='active' ORDER BY name`).bind(o.id).all<any>()).results;
     const got = (await c.env.DB.prepare(`SELECT d.id, d.site_id, d.state, d.tags, d.raw, s.name AS site FROM dailies d JOIN sites s ON s.id=d.site_id WHERE d.org_id=? AND d.day=? AND d.hidden=0`).bind(o.id, today).all<any>()).results;
     // 지난 날짜로 오늘 올라온 안전 건도 대표 한 장에(날짜 보완·늦은 보고)
-    const late = (await c.env.DB.prepare(`SELECT d.id, d.site_id, d.state, d.tags, d.raw, d.day, s.name || ' (' || substr(d.day,6) || ')' AS site FROM dailies d JOIN sites s ON s.id=d.site_id WHERE d.org_id=? AND d.day<? AND d.updated_at>=? AND d.hidden=0 AND d.tags LIKE '%안전%' LIMIT 20`).bind(o.id, today, new Date(Date.now() - 864e5).toISOString()).all<any>()).results;
+    const late = (await c.env.DB.prepare(`SELECT d.id, d.site_id, d.state, d.tags, d.raw, d.day, s.name || ' (' || substr(d.day,6) || ')' AS site FROM dailies d JOIN sites s ON s.id=d.site_id WHERE d.org_id=? AND d.day<? AND d.updated_at>=? AND d.hidden=0 AND d.tags LIKE '%안전%' ORDER BY d.updated_at DESC LIMIT 30`).bind(o.id, today, new Date(Date.now() - 864e5).toISOString()).all<any>()).results;
     const active = new Set(sites.map((s: any) => s.id));
     const wrote = new Set(got.map((g: any) => g.site_id).filter((x: string) => active.has(x)));
     // 사람 단위: 진행 현장에 배정된 직원 중 오늘 안 쓴 사람(현장 하나에 여럿이면 현장 단위로는 안 보임)
@@ -1164,9 +1171,14 @@ app.post('/api/members/:userId/logout', async (c) => {
   if (!t) throw new HttpError(404, '구성원을 찾을 수 없습니다.');
   if (m.role !== 'owner' && (t.role === 'owner' || t.role === 'admin')) throw new HttpError(403, '관리자·소유자는 소유자만 할 수 있습니다.');
   // 분실 폰은 다른 회사 화면을 보고 있을 수도 있다 → 그 사람의 모든 로그인과 그 폰들의 알림 구독을 끊는다(본인은 링크로 다시 들어옴)
-  const r = await c.env.DB.prepare('DELETE FROM sessions WHERE user_id=?').bind(uid).run();
-  await c.env.DB.prepare('DELETE FROM push_subs WHERE user_id=?').bind(uid).run();
+  // 이 회사 화면에 있는 로그인은 끊고, 다른 회사 화면에 있는 로그인은 그 회사에 묶어 이 회사로 못 돌아오게 한다.
+  // (다른 회사 일은 그 회사 관리자 몫. 회장처럼 여러 회사 소유자의 다른 회사 로그인·알림은 건드리지 않는다)
+  const r = await c.env.DB.prepare('DELETE FROM sessions WHERE user_id=? AND (org_id=? OR scope_org=? OR org_id IS NULL)').bind(uid, m.orgId, m.orgId).run();
+  await c.env.DB.prepare('UPDATE sessions SET scope_org=org_id WHERE user_id=? AND scope_org IS NULL').bind(uid).run();
+  await c.env.DB.prepare(`DELETE FROM invites WHERE org_id=? AND email=(SELECT email FROM users WHERE id=?)`).bind(m.orgId, uid).run();
   await c.env.DB.prepare('DELETE FROM handoffs WHERE user_id=?').bind(uid).run();
+  const others = await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM members WHERE user_id=? AND status='active' AND org_id<>?`).bind(uid, m.orgId).first<any>();
+  if (!others?.n) await c.env.DB.prepare('DELETE FROM push_subs WHERE user_id=?').bind(uid).run();
   await audit(c.env, m.orgId, c.get('me').id, 'member.logout', uid, `${r.meta.changes}개`);
   return c.json({ ok: true, ended: r.meta.changes });
 });
