@@ -127,6 +127,21 @@ async function validInvite(c: C, token: unknown) {
   return inv;
 }
 
+app.post('/api/auth/handoff/redeem', async (c) => {
+  const b = await body(c);
+  const code = String(b.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (code.length !== 8) throw bad('코드 8자리를 확인해 주세요.');
+  const h = await c.env.DB.prepare('SELECT * FROM handoffs WHERE code_hash=?').bind(await sha256(code)).first<any>();
+  if (!h || Date.parse(h.expires_at) < Date.now()) throw bad('코드가 맞지 않거나 10분이 지났습니다. 사파리에서 다시 받아 주세요.');
+  await c.env.DB.prepare('DELETE FROM handoffs WHERE code_hash=?').bind(h.code_hash).run();
+  const sid = randomToken();
+  await c.env.DB.prepare('INSERT INTO sessions (id_hash,user_id,org_id,scope_org,expires_at,created_at) VALUES (?,?,?,?,?,?)')
+    .bind(await sha256(sid), h.user_id, h.org_id, h.scope_org, new Date(Date.now() + SESSION_DAYS * 864e5).toISOString(), nowIso()).run();
+  setCookie(c, COOKIE, sid, { httpOnly: true, secure: !devMode(c), sameSite: 'Lax', path: '/', maxAge: SESSION_DAYS * 86400 });
+  if (h.org_id) await audit(c.env, h.org_id, h.user_id, 'auth.handoff');
+  return c.json({ ok: true });
+});
+
 // 초대·로그인 링크 자체로 로그인(문자·카톡으로 받은 일회용 링크). 메일 서비스 없이도 쓸 수 있다.
 app.post('/api/auth/link', async (c) => {
   const b = await body(c);
@@ -151,7 +166,7 @@ app.post('/api/auth/setup', async (c) => {
 // ───────── 세션·권한 확인(매 요청마다 구성원 상태를 다시 본다 → 회수 즉시 반영) ─────────
 app.use('/api/*', async (c, next) => {
   const p = new URL(c.req.url).pathname;
-  if (['/api/auth/request', '/api/auth/verify', '/api/auth/link', '/api/auth/setup', '/api/health'].includes(p)) return next();
+  if (['/api/auth/request', '/api/auth/verify', '/api/auth/link', '/api/auth/handoff/redeem', '/api/auth/setup', '/api/health'].includes(p)) return next();
   const sid = getCookie(c, COOKIE);
   if (!sid) throw new HttpError(401, '로그인이 필요합니다.');
   const s = await c.env.DB.prepare(`SELECT s.id_hash, s.org_id, s.scope_org, s.expires_at, u.id, u.email, u.name FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id_hash=?`)
@@ -181,6 +196,18 @@ async function later(c: C, p: Promise<unknown>) {
 }
 
 app.get('/api/health', (c) => c.json({ ok: true }));
+
+// 홈 화면 앱으로 옮기기: 로그인된 브라우저에서 코드 받기 → 설치한 앱에서 코드 넣기(아이폰은 둘의 로그인이 따로라서)
+app.post('/api/auth/handoff', async (c) => {
+  const sess = await c.env.DB.prepare('SELECT org_id, scope_org FROM sessions WHERE id_hash=?').bind(c.get('sid')).first<any>();
+  const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const rnd = crypto.getRandomValues(new Uint8Array(8));
+  const code = [...rnd].map((x) => A[x % A.length]).join('');
+  await c.env.DB.prepare('DELETE FROM handoffs WHERE user_id=? OR expires_at<?').bind(c.get('me').id, nowIso()).run();
+  await c.env.DB.prepare('INSERT INTO handoffs (code_hash,user_id,org_id,scope_org,expires_at,created_at) VALUES (?,?,?,?,?,?)')
+    .bind(await sha256(code), c.get('me').id, sess?.org_id ?? null, sess?.scope_org ?? null, new Date(Date.now() + 10 * 60e3).toISOString(), nowIso()).run();
+  return c.json({ ok: true, code: code.slice(0, 4) + '-' + code.slice(4) });
+});
 
 app.post('/api/auth/logout', async (c) => {
   const b = await body(c);
@@ -225,6 +252,7 @@ app.post('/api/orgs', async (c) => {
   if (c.get('scope')) throw new HttpError(403, '링크로 들어온 상태에서는 회사를 만들 수 없습니다.');
   const name = str(b.name, 60, '회사 이름');
   if (findSensitive(name).length) throw new HttpError(422, '회사 이름에 넣을 수 없는 정보가 있습니다.');
+  if (b.title && findSensitive(String(b.title)).length) throw new HttpError(422, '직함에 넣을 수 없는 정보가 있습니다.');
   const me = c.get('me');
   const orgId = newId('o_');
   const t = nowIso();
@@ -633,7 +661,7 @@ app.post('/api/decisions', async (c) => {
   const detail = str(b.detail, 2000, '설명', false);
   const due = str(b.due, 10, '마감', false);
   if (due && !isDay(due)) throw bad('마감 날짜 형식을 확인해 주세요.');
-  if (findSensitive(title, detail).length) throw new HttpError(422, '넣을 수 없는 정보가 있습니다.');
+  if (findSensitive(title, detail, b.biz).length) throw new HttpError(422, '넣을 수 없는 정보가 있습니다.');
   const id = newId('q_');
   await c.env.DB.prepare('INSERT INTO decisions (id,org_id,title,biz,due,detail,created_by,created_at) VALUES (?,?,?,?,?,?,?,?)')
     .bind(id, m.orgId, title, str(b.biz, 40, '사업', false), due, detail, c.get('me').id, nowIso()).run();
@@ -782,6 +810,7 @@ app.patch('/api/members/:userId', async (c) => {
   if (!['owner', 'admin', 'member', 'viewer'].includes(role)) throw bad('등급을 확인해 주세요.');
   if (m.role !== 'owner' && (target.role === 'owner' || target.role === 'admin' || role === 'owner' || role === 'admin')) throw new HttpError(403, '관리자·소유자 등급은 소유자만 바꿀 수 있습니다.');
   if (target.role === 'owner' && role !== 'owner') await ensureAnotherOwner(c, m.orgId, uid);
+  if (b.title !== undefined && findSensitive(String(b.title)).length) throw new HttpError(422, '직함에 넣을 수 없는 정보가 있습니다.');
   await c.env.DB.prepare('UPDATE members SET role=?, title=? WHERE org_id=? AND user_id=?')
     .bind(role, b.title !== undefined ? str(b.title, 30, '직함', false) : (target.title ?? ''), m.orgId, uid).run();
   await audit(c.env, m.orgId, me.id, 'member.role', uid, `${target.role}→${role}`);
@@ -980,7 +1009,7 @@ app.post('/api/visits', async (c) => {
     .bind(id, m.orgId, r.id, place, arrivedAt, kstTime(), text, result, revisitDay, parts, signer, sign ? '' : noSign, c.get('me').id, nowIso()).run();
   if (signBytes) await addPhoto(c, m.orgId, r.id, 'image/png', signBytes, 'sign', `${place} 확인`, id);
   await rememberClient(c, m.orgId, b.clientId, id);
-  if (autoTags(line).includes('안전')) await later(c, notify(c.env, m.orgId, ['owner', 'admin'], { title: `[안전] ${r.site.name}`, body: line.slice(0, 120), url: `/#d-${r.id}`, tag: 'safety-' + r.id, urgent: true }, 'safety', `safety:${id}`));
+  if (autoTags(line).includes('안전') || (Array.isArray(b.tags) && b.tags.includes('안전'))) await later(c, notify(c.env, m.orgId, ['owner', 'admin'], { title: `[안전] ${r.site.name}`, body: line.slice(0, 120), url: `/#d-${r.id}`, tag: 'safety-' + r.id, urgent: true }, 'safety', `safety:${id}`));
   else await later(c, aiSafety(c, m.orgId, r.id, r.site.name, line));
   return c.json({ ok: true, id, dailyId: r.id, tags: r.tags });
 });
@@ -1132,7 +1161,10 @@ app.post('/api/members/:userId/logout', async (c) => {
   const t = await c.env.DB.prepare('SELECT role FROM members WHERE org_id=? AND user_id=?').bind(m.orgId, uid).first<any>();
   if (!t) throw new HttpError(404, '구성원을 찾을 수 없습니다.');
   if (m.role !== 'owner' && (t.role === 'owner' || t.role === 'admin')) throw new HttpError(403, '관리자·소유자는 소유자만 할 수 있습니다.');
-  const r = await c.env.DB.prepare('DELETE FROM sessions WHERE user_id=? AND org_id=?').bind(uid, m.orgId).run();
+  // 분실 폰은 다른 회사 화면을 보고 있을 수도 있다 → 그 사람의 모든 로그인과 그 폰들의 알림 구독을 끊는다(본인은 링크로 다시 들어옴)
+  const r = await c.env.DB.prepare('DELETE FROM sessions WHERE user_id=?').bind(uid).run();
+  await c.env.DB.prepare('DELETE FROM push_subs WHERE user_id=?').bind(uid).run();
+  await c.env.DB.prepare('DELETE FROM handoffs WHERE user_id=?').bind(uid).run();
   await audit(c.env, m.orgId, c.get('me').id, 'member.logout', uid, `${r.meta.changes}개`);
   return c.json({ ok: true, ended: r.meta.changes });
 });

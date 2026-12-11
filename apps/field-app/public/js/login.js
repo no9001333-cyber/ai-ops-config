@@ -1,4 +1,4 @@
-import { $, esc, api, S, store, loadMe, route, flushOutbox, logout, V } from './core.js';
+import { $, esc, api, S, store, loadMe, route, flushOutbox, logout, V, toast } from './core.js';
 
 // ───────── 로그인 ─────────
 export function viewLogin() {
@@ -36,8 +36,14 @@ export function viewLogin() {
     <form id="f2" hidden><label for="cd">받은 코드 6자리</label><input id="cd" inputmode="numeric" autocomplete="one-time-code" pattern="\\d{6}" maxlength="6" required>
     <label for="nm">이름 (처음 한 번)</label><input id="nm" autocomplete="name" placeholder="예: 홍길동">
     <div class="btns"><button class="main">로그인</button><button type="button" class="link" id="again">코드 다시 받기</button></div></form>
-    <p id="msg" class="hint"></p></div>`;
+    <p id="msg" class="hint"></p></div>
+  <div class="login card"><b>홈 화면 앱에서 처음 여셨나요?</b><p class="meta">사파리(브라우저)에서 앱을 열고 <b>내 정보 → 코드 받기</b>를 누른 뒤, 그 코드를 여기에 넣으세요.</p>
+    <form id="f3"><input id="hc" maxlength="9" placeholder="예: AB12-CD34" autocapitalize="characters" autocomplete="off"><div class="btns"><button class="main">코드로 들어오기</button></div></form></div>`;
   const msg = $('#msg');
+  $('#f3').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try { await api('POST', '/api/auth/handoff/redeem', { code: $('#hc').value }); await loadMe(); route(); flushOutbox(); } catch (er) { toast(er.message); }
+  });
   const send = async (e) => {
     e?.preventDefault(); msg.textContent = '보내는 중…';
     try {

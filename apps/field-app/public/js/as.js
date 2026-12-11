@@ -1,6 +1,6 @@
 // AS 방문 한 화면: 방문 한 건 = 카드 하나. 장소 고르고, 말하고, 결과 누르고, 서명 받고 "저장하고 다음".
 import { $, esc, api, store, mine, toast, today, addDay, nowHM, uid, writable, sendOrKeep, shrinkPhoto, attachMic, V } from './core.js';
-import { findSensitiveDetail, maskSensitive } from '../lib/rules.js';
+import { findSensitiveDetail, maskSensitive, autoTags } from '../lib/rules.js';
 
 const RESULT = [['done', '완료'], ['revisit', '재방문'], ['quote', '견적']];
 const NOSIGN = ['부재', '고객 거부', '공용부', '전화로 확인'];
@@ -36,7 +36,7 @@ export async function viewAS(site) {
     <div class="seg" id="res">${RESULT.map(([k, l]) => `<button type="button" data-r="${k}">${l}</button>`).join('')}</div>
     <div id="revBox" hidden><label for="rev">다시 갈 날</label><input id="rev" type="date" min="${today()}"></div>
     <label for="parts">쓴 부품 (선택)</label><input id="parts" maxlength="200" placeholder="예: 월패드 1, 커넥터 2">
-    <div class="chips tagrow"><label class="photo-btn"><input type="file" id="pic" accept="image/*" capture="environment" multiple hidden>사진</label></div>
+    <div class="chips tagrow"><button type="button" id="safe" class="t-safe" aria-pressed="false" title="다치거나 위험했으면 누르세요. 대표에게 바로 알림이 갑니다.">안전</button><label class="photo-btn"><input type="file" id="pic" accept="image/*" capture="environment" multiple hidden>사진</label></div>
     <div id="thumbs" class="thumbs"></div>
     <label>고객 확인</label>
     <div class="signwrap"><canvas id="sign" width="600" height="220" aria-label="서명 칸"></canvas><button type="button" class="link" id="clr">지우기</button></div>
@@ -48,6 +48,8 @@ export async function viewAS(site) {
   </form>`;
 
   const place = $('#place'), body = $('#body');
+  const safeBtn = $('#safe'); const drawSafe = () => safeBtn.setAttribute('aria-pressed', !!st.safe || autoTags(body.value).includes('안전'));
+  safeBtn.addEventListener('click', () => { st.safe = !st.safe; drawSafe(); }); body.addEventListener('input', drawSafe); drawSafe();
   place.value = st.place || ''; body.value = st.body || ''; $('#parts').value = st.parts || ''; $('#signer').value = st.signer || ''; $('#rev').value = st.rev || addDay(today(), 1);
   const save = () => store.set(key, { site: site.id, place: place.value, body: body.value, parts: $('#parts').value, signer: $('#signer').value, result: st.result, rev: $('#rev').value, noSign: st.noSign, arrived: st.arrived });
   const draw = () => {
@@ -114,7 +116,7 @@ export async function viewAS(site) {
       return;
     }
     const payload = { siteId: site.id, place: place.value.trim(), body: body.value.trim(), result: st.result, revisitDay: st.result === 'revisit' ? $('#rev').value : '',
-      parts: $('#parts').value.trim(), signer: $('#signer').value.trim(), noSignReason: st.signed ? '' : st.noSign, sign: st.signed ? cv.toDataURL('image/png') : '', arrivedAt: st.arrived, clientId: uid(), day: fixDay() }; // 날짜는 누른 순간 기준(자정 넘어 전송돼도 그날로)
+      parts: $('#parts').value.trim(), signer: $('#signer').value.trim(), noSignReason: st.signed ? '' : st.noSign, sign: st.signed ? cv.toDataURL('image/png') : '', arrivedAt: st.arrived, clientId: uid(), day: fixDay(), tags: st.safe ? ['안전'] : [] }; // 날짜는 누른 순간 기준(자정 넘어 전송돼도 그날로)
     const btn = $('#send'); btn.disabled = true; $('#msg').textContent = '저장하는 중…';
     try {
       const r = await sendOrKeep('visit', payload);
@@ -122,7 +124,7 @@ export async function viewAS(site) {
       for (const p of st.photos) { const x = await sendOrKeep('photo', { siteId: site.id, day: payload.day, caption: payload.place, clientId: uid() }, { blob: p.blob }); phone ||= x.saved === 'phone'; }
       toast(phone ? '연결이 없어 휴대폰에 보관했습니다. 연결되면 저절로 보냅니다.' : `저장했습니다: ${payload.place}`);
       if (payload.day !== today()) store.set(mine('draft'), {}); // 지난 날 보완은 한 건 하고 오늘로 돌아옴
-      store.set(key, {}); Object.assign(st, { result: 'done', noSign: '', arrived: nowHM(), photos: [] });
+      store.set(key, {}); Object.assign(st, { result: 'done', noSign: '', arrived: nowHM(), photos: [], safe: false }); drawSafe();
       place.value = ''; body.value = ''; $('#parts').value = ''; $('#signer').value = ''; clearSign(); drawThumbs(); draw();
       $('#msg').textContent = ''; window.scrollTo(0, 0); loadToday();
       api('GET', `/api/visits/places?site=${encodeURIComponent(site.id)}`).then((ps) => { $('#places').innerHTML = ps.map((p) => `<button type="button" data-p="${esc(p)}">${esc(p)}</button>`).join(''); }).catch(() => {});

@@ -433,4 +433,32 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
     expect(ov.signals.some((x: any) => x.tags.includes('안전'))).toBe(true);
     expect(autoTags('오전 폭우 경보 맨홀 작업 중지')).toEqual(['날씨']);
   });
+  it('9회차: 회차마다 새로 모은 사고·일반 문장(처음 보는 말투) 재현 85% 이상, 오탐 1% 이하', async () => {
+    const fs = await import('node:fs');
+    const fresh: [string, boolean][] = JSON.parse(fs.readFileSync(new URL('./corpus/safety_fresh.json', import.meta.url), 'utf8'));
+    const pos = fresh.filter(([, v]) => v), negs = fresh.filter(([, v]) => !v);
+    const rec = pos.filter(([t]) => autoTags(t).includes('안전')).length / pos.length;
+    const fp = negs.filter(([t]) => autoTags(t).includes('안전')).length / negs.length;
+    expect(rec).toBeGreaterThan(0.8);
+    expect(fp).toBeLessThan(0.01);
+  });
+  it('9회차: AS 안전 버튼은 안전으로 저장, 분실 로그아웃은 다른 회사 세션도 끊음, 홈 화면 앱 코드로 옮겨 감, 말로 나눈 번호 막음', async () => {
+    const { owner, sa } = await setup();
+    const g = await invite(owner, 'g@co.kr', 'member', [sa]);
+    const v = (await g.call('POST', '/api/visits', { siteId: sa, place: '푸른마을 101동', body: '월패드 교체 중 좀 놀람', signer: '입주민', sign: PNG, tags: ['안전'] })).data;
+    expect(v.tags).toContain('안전');
+    const ho = (await g.call('POST', '/api/auth/handoff')).data.code;
+    expect(ho).toMatch(/^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+    const app2 = new Client('g@co.kr');
+    expect((await app2.call('POST', '/api/auth/handoff/redeem', { code: ho })).status).toBe(200);
+    expect((await app2.call('GET', '/api/me')).data.me.email).toBe('g@co.kr');
+    expect((await new Client('z').call('POST', '/api/auth/handoff/redeem', { code: ho })).status).toBe(400);
+    const gid = (await owner.call('GET', '/api/members')).data.members.find((m: any) => m.email === 'g@co.kr').id;
+    const r = await owner.call('POST', `/api/members/${gid}/logout`);
+    expect(r.data.ended).toBeGreaterThanOrEqual(2);
+    expect((await app2.call('GET', '/api/me')).status).toBe(401);
+    for (const t of ['외국인 등록번호 앞 950101 뒤 5123456', '생일 900101 뒷번호 1234567', '국민 123456-78-901234', '현관 키패드 4812', '현관 비번 0 4 1 2'])
+      expect(findSensitive(t).length, t).toBeGreaterThan(0);
+    expect(findSensitive('공동현관 호출 1203 눌러 들어감')).toEqual([]);
+  });
 });
