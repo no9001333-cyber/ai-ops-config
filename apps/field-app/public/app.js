@@ -89,6 +89,30 @@ function viewLogin() {
   const q = new URLSearchParams(location.search);
   const invite = q.get('invite') || store.get('invite', '');
   if (q.get('invite')) store.set('invite', q.get('invite'));
+  const setup = q.get('setup');
+  const done = async () => { store.set('invite', ''); history.replaceState(null, '', '/' + location.hash); await loadMe(); route(); flushOutbox(); };
+  if (invite && !q.get('code')) {
+    V.innerHTML = `<div class="login card"><h2>들어가기</h2><p class="meta">회사에서 보낸 링크입니다. 한 번 들어오면 이 휴대폰에서는 계속 로그인되어 있습니다.</p>
+      <form id="lf"><label for="ln">이름 (처음 한 번)</label><input id="ln" autocomplete="name" placeholder="예: 홍길동" maxlength="40">
+      <div class="btns"><button class="main">들어가기</button></div></form><p id="msg" class="hint"></p></div>`;
+    $('#lf').addEventListener('submit', async (e) => {
+      e.preventDefault(); $('#msg').textContent = '확인 중…';
+      try { await api('POST', '/api/auth/link', { invite, name: $('#ln').value }); await done(); }
+      catch (er) { store.set('invite', ''); $('#msg').textContent = er.message; }
+    });
+    return;
+  }
+  if (setup) {
+    V.innerHTML = `<div class="login card"><h2>처음 설정</h2><p class="meta">회사 소유자 계정을 만듭니다. 이 주소는 다른 사람에게 보내지 마세요.</p>
+      <form id="sf"><label for="se">이메일</label><input id="se" type="email" required autocomplete="email"><label for="sn2">이름</label><input id="sn2" maxlength="40" autocomplete="name">
+      <div class="btns"><button class="main">시작</button></div></form><p id="msg" class="hint"></p></div>`;
+    $('#sf').addEventListener('submit', async (e) => {
+      e.preventDefault(); $('#msg').textContent = '확인 중…';
+      try { await api('POST', '/api/auth/setup', { token: setup, email: $('#se').value, name: $('#sn2').value }); history.replaceState(null, '', '/'); await loadMe(); route(); }
+      catch (er) { $('#msg').textContent = er.message; }
+    });
+    return;
+  }
   V.innerHTML = `<div class="login card">
     <h2>로그인</h2><p class="meta">${invite ? '초대받은 이메일을 넣으면 코드를 보내 드립니다.' : '회사 이메일을 넣으면 로그인 코드를 보내 드립니다.'} 비밀번호는 없습니다.</p>
     <form id="f1"><label for="em">이메일</label><input id="em" type="email" autocomplete="email" inputmode="email" required value="${esc(q.get('email') || store.get('email', ''))}">
@@ -104,7 +128,7 @@ function viewLogin() {
       const d = await api('POST', '/api/auth/request', { email: $('#em').value });
       store.set('email', $('#em').value.trim());
       $('#f2').hidden = false; $('#cd').focus();
-      msg.textContent = d.devCode ? `시험 모드 코드: ${d.devCode}` : d.mailed ? '메일로 코드를 보냈습니다(10분 안에 입력).' : '메일 발송이 설정되지 않았습니다. 관리자에게 문의해 주세요.';
+      msg.textContent = d.devCode ? `시험 모드 코드: ${d.devCode}` : d.mailed ? '메일로 코드를 보냈습니다(10분 안에 입력).' : '지금은 메일로 코드를 보낼 수 없습니다. 관리자에게 로그인 링크를 받아 주세요.';
     } catch (er) { msg.textContent = er.message; }
   };
   $('#f1').addEventListener('submit', send);
@@ -323,7 +347,7 @@ async function decideClick(e) {
 
 // ───────── 관리 ─────────
 const ADMIN_TABS = [['members', '구성원'], ['sites', '현장'], ['kinds', '양식'], ['deadlines', '마감'], ['export', '내보내기'], ['audit', '기록']];
-const ACT = { 'auth.login': '로그인', 'org.create': '회사 만듦', 'member.join': '가입', 'member.remove': '구성원 내보냄', 'member.role': '등급 바꿈', 'invite.create': '초대', 'site.create': '현장 추가', 'site.update': '현장 수정', 'site.members': '현장 배정 바꿈', 'kind.create': '양식 추가', 'kind.update': '양식 수정', 'daily.create': '일보 올림', 'daily.update': '일보 고침', 'daily.approve': '일보 승인', 'daily.return': '일보 반려', 'daily.reopen': '일보 되돌림', 'decision.create': '안건 올림', 'decision.go': 'Go 결정', 'decision.stop': 'Stop 결정', 'decision.hold': '보류', 'decision.pending': '결정 되돌림', 'deadline.create': '마감 추가', 'deadline.done': '마감 완료', 'deadline.open': '마감 다시 열기', 'deadline.missed': '마감 놓침', 'export.dailies': '엑셀 내보내기' };
+const ACT = { 'auth.login': '로그인', 'org.create': '회사 만듦', 'member.join': '가입', 'member.remove': '구성원 내보냄', 'member.role': '등급 바꿈', 'member.link': '로그인 링크 발급', 'invite.create': '초대', 'site.create': '현장 추가', 'site.update': '현장 수정', 'site.members': '현장 배정 바꿈', 'kind.create': '양식 추가', 'kind.update': '양식 수정', 'daily.create': '일보 올림', 'daily.update': '일보 고침', 'daily.approve': '일보 승인', 'daily.return': '일보 반려', 'daily.reopen': '일보 되돌림', 'decision.create': '안건 올림', 'decision.go': 'Go 결정', 'decision.stop': 'Stop 결정', 'decision.hold': '보류', 'decision.pending': '결정 되돌림', 'deadline.create': '마감 추가', 'deadline.done': '마감 완료', 'deadline.open': '마감 다시 열기', 'deadline.missed': '마감 놓침', 'export.dailies': '엑셀 내보내기' };
 async function viewAdmin(tab) {
   V.innerHTML = `<h2>관리</h2><div class="tabs">${ADMIN_TABS.map(([k, l]) => `<a href="#admin-${k}"><button class="small" aria-pressed="${k === tab}" ${k === tab ? 'style="background:var(--dark);color:#fff"' : ''}>${l}</button></a>`).join('')}<a href="#me"><button class="small">내 정보</button></a></div><div id="ad"><p class="empty">불러오는 중…</p></div>`;
   const ad = $('#ad');
@@ -343,9 +367,9 @@ async function adminMembers(ad) {
     <label>배정 현장 (직원만, 안 고르면 배정 없는 현장 전체)</label><div class="chips" id="isites" style="flex-wrap:wrap">${S.sites.map((s) => `<button type="button" data-s="${esc(s.id)}" aria-pressed="false">${esc(s.name)}</button>`).join('')}</div>
     <div class="btns"><button class="main">초대 링크 만들기</button></div><div id="il"></div></form></details>
   <p class="meta">등급: 소유자=전부·결정 / 관리자=구성원·현장·양식·승인 / 직원=배정 현장 일보 쓰기 / 열람자=보기만. 빼면 그 즉시 접속이 끊기고, 쓴 일보는 회사에 남습니다.</p>
-  <table><thead><tr><th>이름</th><th>등급</th><th></th></tr></thead><tbody>${members.map((m) => `<tr data-u="${esc(m.id)}"><td>${esc(m.name)}<div class="meta">${esc(m.email)}${m.status === 'removed' ? ' · 회수됨' : ''}</div></td>
-    <td>${m.status === 'active' && m.id !== S.me.id && roles.includes(m.role) ? `<select data-role aria-label="등급">${roles.map((r) => `<option value="${r}" ${r === m.role ? 'selected' : ''}>${ROLE[r]}</option>`).join('')}</select>` : ROLE[m.role]}</td>
-    <td>${m.status === 'active' && m.id !== S.me.id && roles.includes(m.role) ? '<button class="small stop" data-rm>빼기</button>' : ''}</td></tr>`).join('')}</tbody></table>
+  <table><thead><tr><th>이름</th><th style="white-space:nowrap">등급</th><th></th></tr></thead><tbody>${members.map((m) => `<tr data-u="${esc(m.id)}"><td>${esc(m.name)}<div class="meta">${esc(m.email)}${m.status === 'removed' ? ' · 회수됨' : ''}</div></td>
+    <td style="white-space:nowrap">${m.status === 'active' && m.id !== S.me.id && roles.includes(m.role) ? `<select data-role aria-label="등급">${roles.map((r) => `<option value="${r}" ${r === m.role ? 'selected' : ''}>${ROLE[r]}</option>`).join('')}</select>` : ROLE[m.role]}</td>
+    <td><div style="display:flex;flex-direction:column;gap:4px;align-items:flex-end">${m.status === 'active' && (m.id === S.me.id || roles.includes(m.role)) ? '<button class="small" data-ln style="white-space:nowrap">링크</button> ' : ''}${m.status === 'active' && m.id !== S.me.id && roles.includes(m.role) ? '<button class="small stop" data-rm>빼기</button>' : ''}</div></td></tr>`).join('')}</tbody></table>
   ${invites.length ? `<h3>사용 전 초대</h3>${invites.map((i) => `<div class="meta">${esc(i.email)} · ${ROLE[i.role]} · ${esc(i.expires_at.slice(0, 10))}까지</div>`).join('')}` : ''}`;
   const picked = new Set();
   $('#isites').addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; const on = b.getAttribute('aria-pressed') !== 'true'; b.setAttribute('aria-pressed', on); on ? picked.add(b.dataset.s) : picked.delete(b.dataset.s); });
@@ -353,11 +377,19 @@ async function adminMembers(ad) {
     e.preventDefault();
     try {
       const r = await api('POST', '/api/invites', { email: $('#ie').value, role: $('#ir').value, siteIds: [...picked] });
-      $('#il').innerHTML = `<p class="ok">${r.mailed ? '초대 메일을 보냈습니다. ' : ''}아래 링크를 문자·카톡으로 보내도 됩니다(7일 유효, 그 이메일로만 사용).</p><input readonly id="lk" value="${esc(r.link)}"><div class="btns"><button type="button" id="cp">링크 복사</button></div>`;
+      $('#il').innerHTML = `<p class="ok">${r.mailed ? '초대 메일을 보냈습니다. ' : ''}아래 링크를 문자·카톡으로 보내세요. 링크를 열면 바로 들어옵니다(7일, 한 번만).</p><input readonly id="lk" value="${esc(r.link)}"><div class="btns"><button type="button" id="cp">링크 복사</button></div>`;
       $('#cp').addEventListener('click', async () => { try { await navigator.clipboard.writeText(r.link); toast('복사했습니다.'); } catch { $('#lk').select(); } });
     } catch (er) { $('#il').innerHTML = `<p class="warn">${esc(er.message)}</p>`; }
   });
   ad.querySelectorAll('select[data-role]').forEach((s) => s.addEventListener('change', async () => { try { await api('PATCH', '/api/members/' + s.closest('tr').dataset.u, { role: s.value }); toast('등급을 바꿨습니다.'); } catch (er) { toast(er.message); adminMembers(ad); } }));
+  ad.querySelectorAll('button[data-ln]').forEach((b) => b.addEventListener('click', async () => {
+    try {
+      const r = await api('POST', '/api/members/' + b.closest('tr').dataset.u + '/login-link');
+      const tr = b.closest('tr'); const row = document.createElement('tr');
+      row.innerHTML = `<td colspan="3"><p class="ok">이 링크를 본인에게 문자·카톡으로 보내세요(7일, 한 번만).</p><input readonly value="${esc(r.link)}"></td>`; tr.after(row);
+      try { await navigator.clipboard.writeText(r.link); toast('링크를 복사했습니다.'); } catch {}
+    } catch (er) { toast(er.message); }
+  }));
   ad.querySelectorAll('button[data-rm]').forEach((b) => b.addEventListener('click', async () => {
     if (b.dataset.sure !== '1') { b.dataset.sure = '1'; b.textContent = '정말 빼기'; return; }
     try { await api('DELETE', '/api/members/' + b.closest('tr').dataset.u); toast('뺐습니다. 접속이 바로 끊깁니다.'); adminMembers(ad); } catch (er) { toast(er.message); }

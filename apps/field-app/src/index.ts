@@ -79,16 +79,19 @@ app.post('/api/auth/verify', async (c) => {
   }
   await c.env.DB.prepare('DELETE FROM otps WHERE email=?').bind(email).run();
 
+  return loginAs(c, email, b.name, b.invite);
+});
+
+/** 이메일로 사용자 찾기(없으면 만듦) → 초대가 있으면 가입 처리 → 세션 쿠키 발급 */
+async function loginAs(c: C, email: string, name: unknown, invite?: unknown) {
   let user = await c.env.DB.prepare('SELECT * FROM users WHERE email=?').bind(email).first<any>();
   if (!user) {
-    user = { id: newId('u_'), email, name: str(b.name, 40, '이름', false) || email.split('@')[0] };
+    user = { id: newId('u_'), email, name: str(name, 40, '이름', false) || email.split('@')[0] };
     await c.env.DB.prepare('INSERT INTO users (id,email,name,created_at) VALUES (?,?,?,?)').bind(user.id, email, user.name, nowIso()).run();
   }
-
   let orgId: string | null = null;
-  if (b.invite) {
-    const inv = await c.env.DB.prepare('SELECT * FROM invites WHERE token_hash=?').bind(await sha256(String(b.invite))).first<any>();
-    if (!inv || inv.used_at || Date.parse(inv.expires_at) < Date.now()) throw bad('초대 링크가 만료되었거나 이미 쓰였습니다.');
+  if (invite) {
+    const inv = await validInvite(c, invite);
     if (inv.email !== email) throw bad('초대받은 이메일로 로그인해 주세요.');
     await c.env.DB.batch([
       c.env.DB.prepare(`INSERT INTO members (org_id,user_id,role,status,created_at) VALUES (?,?,?,'active',?)
@@ -103,19 +106,42 @@ app.post('/api/auth/verify', async (c) => {
     const m = await c.env.DB.prepare(`SELECT org_id FROM members WHERE user_id=? AND status='active' ORDER BY created_at LIMIT 1`).bind(user.id).first<any>();
     orgId = m?.org_id ?? null;
   }
-
   const sid = randomToken();
   await c.env.DB.prepare('INSERT INTO sessions (id_hash,user_id,org_id,expires_at,created_at) VALUES (?,?,?,?,?)')
     .bind(await sha256(sid), user.id, orgId, new Date(Date.now() + SESSION_DAYS * 864e5).toISOString(), nowIso()).run();
   setCookie(c, COOKIE, sid, { httpOnly: true, secure: !devMode(c), sameSite: 'Lax', path: '/', maxAge: SESSION_DAYS * 86400 });
   await audit(c.env, orgId, user.id, 'auth.login');
   return c.json({ ok: true });
+}
+
+async function validInvite(c: C, token: unknown) {
+  const inv = await c.env.DB.prepare('SELECT * FROM invites WHERE token_hash=?').bind(await sha256(String(token))).first<any>();
+  if (!inv || inv.used_at || Date.parse(inv.expires_at) < Date.now()) throw bad('링크가 만료되었거나 이미 쓰였습니다. 관리자에게 새 링크를 받아 주세요.');
+  return inv;
+}
+
+// 초대·로그인 링크 자체로 로그인(문자·카톡으로 받은 일회용 링크). 메일 서비스 없이도 쓸 수 있다.
+app.post('/api/auth/link', async (c) => {
+  const b = await body(c);
+  const inv = await validInvite(c, str(b.invite, 100, '링크'));
+  return loginAs(c, inv.email, b.name, b.invite);
+});
+
+// 최초 소유자 들어오기: 서버 비밀값 SETUP_TOKEN 을 아는 사람만. 소유자가 휴대폰을 바꿨을 때 복구용으로도 쓴다.
+app.post('/api/auth/setup', async (c) => {
+  const b = await body(c);
+  const want = c.env.SETUP_TOKEN;
+  if (!want || want.length < 24) throw new HttpError(404, '사용할 수 없습니다.');
+  if ((await sha256(str(b.token, 200, '설치 키'))) !== (await sha256(want))) throw new HttpError(403, '설치 키가 맞지 않습니다.');
+  const email = str(b.email, 200, '이메일').toLowerCase();
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw bad('이메일 형식을 확인해 주세요.');
+  return loginAs(c, email, b.name);
 });
 
 // ───────── 세션·권한 확인(매 요청마다 구성원 상태를 다시 본다 → 회수 즉시 반영) ─────────
 app.use('/api/*', async (c, next) => {
   const p = new URL(c.req.url).pathname;
-  if (p.startsWith('/api/auth/request') || p.startsWith('/api/auth/verify') || p === '/api/health') return next();
+  if (['/api/auth/request', '/api/auth/verify', '/api/auth/link', '/api/auth/setup', '/api/health'].includes(p)) return next();
   const sid = getCookie(c, COOKIE);
   if (!sid) throw new HttpError(401, '로그인이 필요합니다.');
   const s = await c.env.DB.prepare(`SELECT s.id_hash, s.org_id, s.expires_at, u.id, u.email, u.name FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id_hash=?`)
@@ -562,9 +588,23 @@ app.post('/api/invites', async (c) => {
     .bind(await sha256(token), m.orgId, email, role, JSON.stringify(siteIds), c.get('me').id, new Date(Date.now() + 7 * 864e5).toISOString()).run();
   const link = `${new URL(c.req.url).origin}/?invite=${token}&email=${encodeURIComponent(email)}`;
   const mailed = await sendMail(c.env, email, `[${c.env.APP_NAME || '현장일보'}] ${m.orgName} 초대`,
-    `${m.orgName}에서 현장 업무 앱에 초대했습니다.\n아래 링크를 휴대폰에서 열고, 이 이메일로 받은 코드로 로그인하세요(7일 안).\n${link}`);
+    `${m.orgName}에서 현장 업무 앱에 초대했습니다.\n아래 링크를 휴대폰에서 열면 바로 들어옵니다(7일 안, 한 번만).\n${link}`);
   await audit(c.env, m.orgId, c.get('me').id, 'invite.create', email, role);
   return c.json({ ok: true, link, mailed });
+});
+
+// 기존 구성원에게 다시 로그인 링크(휴대폰 바꿈·로그아웃). 등급은 그대로.
+app.post('/api/members/:userId/login-link', async (c) => {
+  const m = mem(c, 'admin');
+  const uid = c.req.param('userId');
+  const t = await c.env.DB.prepare(`SELECT m.role, u.email FROM members m JOIN users u ON u.id=m.user_id WHERE m.org_id=? AND m.user_id=? AND m.status='active'`).bind(m.orgId, uid).first<any>();
+  if (!t) throw new HttpError(404, '구성원을 찾을 수 없습니다.');
+  if (uid !== c.get('me').id && ROLE_RANK[t.role as Role] >= ROLE_RANK[m.role]) throw new HttpError(403, '같은 등급 이상에게는 링크를 만들 수 없습니다.');
+  const token = randomToken(24);
+  await c.env.DB.prepare('INSERT INTO invites (token_hash,org_id,email,role,site_ids,created_by,expires_at) VALUES (?,?,?,?,?,?,?)')
+    .bind(await sha256(token), m.orgId, t.email, t.role, '[]', c.get('me').id, new Date(Date.now() + 7 * 864e5).toISOString()).run();
+  await audit(c.env, m.orgId, c.get('me').id, 'member.link', t.email);
+  return c.json({ ok: true, link: `${new URL(c.req.url).origin}/?invite=${token}` });
 });
 
 app.patch('/api/members/:userId', async (c) => {
@@ -601,6 +641,8 @@ app.delete('/api/members/:userId', async (c) => {
     c.env.DB.prepare(`UPDATE members SET status='removed', removed_at=? WHERE org_id=? AND user_id=?`).bind(nowIso(), m.orgId, uid),
     c.env.DB.prepare(`DELETE FROM site_members WHERE user_id=? AND site_id IN (SELECT id FROM sites WHERE org_id=?)`).bind(uid, m.orgId),
     c.env.DB.prepare(`DELETE FROM sessions WHERE user_id=? AND org_id=?`).bind(uid, m.orgId),
+    // 아직 안 쓴 초대·로그인 링크도 무효(내보낸 사람이 옛 링크로 다시 들어오지 못하게)
+    c.env.DB.prepare(`DELETE FROM invites WHERE org_id=? AND used_at IS NULL AND email=(SELECT email FROM users WHERE id=?)`).bind(m.orgId, uid),
   ]);
   await audit(c.env, m.orgId, c.get('me').id, 'member.remove', uid);
   return c.json({ ok: true });

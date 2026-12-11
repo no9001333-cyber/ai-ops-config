@@ -11,6 +11,7 @@ export interface Env {
   DEV_MODE?: string;
   ANTHROPIC_API_KEY?: string;
   OTP_PEPPER?: string;
+  SETUP_TOKEN?: string;
   RESEND_API_KEY?: string;
   MAIL_FROM?: string;
 }

@@ -205,3 +205,47 @@ describe('결정과 내보내기', () => {
     expect(a.some((x: any) => x.action === 'org.create')).toBe(true);
   });
 });
+
+describe('링크 로그인(메일 없이)', () => {
+  it('초대 링크로 바로 들어오고, 한 번만 쓴다', async () => {
+    const { owner, s1 } = await setupOrg();
+    const r = await owner.call('POST', '/api/invites', { email: 'w@co.kr', role: 'member', siteIds: [s1] });
+    const token = new URL(r.data.link).searchParams.get('invite')!;
+    const w = new Client('w@co.kr');
+    expect((await w.call('POST', '/api/auth/link', { invite: token, name: '김현장' })).status).toBe(200);
+    const me = (await w.call('GET', '/api/me')).data;
+    expect(me.org.role).toBe('member');
+    expect((await new Client('z@co.kr').call('POST', '/api/auth/link', { invite: token })).status).toBe(400);
+  });
+  it('로그인 링크 다시 받기는 등급을 그대로 두고, 내보내면 남은 링크도 무효', async () => {
+    const { owner } = await setupOrg();
+    const w = await invite(owner, 'w@co.kr', 'viewer');
+    const uid = (await w.call('GET', '/api/me')).data.me.id;
+    const l = await owner.call('POST', `/api/members/${uid}/login-link`);
+    expect(l.status).toBe(200);
+    const t = new URL(l.data.link).searchParams.get('invite')!;
+    const w2 = new Client('w@co.kr');
+    expect((await w2.call('POST', '/api/auth/link', { invite: t })).status).toBe(200);
+    expect((await w2.call('GET', '/api/me')).data.org.role).toBe('viewer');
+    const l2 = await owner.call('POST', `/api/members/${uid}/login-link`);
+    await owner.call('DELETE', `/api/members/${uid}`);
+    const t2 = new URL(l2.data.link).searchParams.get('invite')!;
+    expect((await new Client('w@co.kr').call('POST', '/api/auth/link', { invite: t2 })).status).toBe(400);
+  });
+  it('직원은 로그인 링크를 못 만든다, 관리자는 소유자 링크를 못 만든다', async () => {
+    const { owner } = await setupOrg();
+    const ownerId = (await owner.call('GET', '/api/me')).data.me.id;
+    const a = await invite(owner, 'a@co.kr', 'admin');
+    const w = await invite(owner, 'w@co.kr', 'member');
+    expect((await w.call('POST', `/api/members/${ownerId}/login-link`)).status).toBe(403);
+    expect((await a.call('POST', `/api/members/${ownerId}/login-link`)).status).toBe(403);
+  });
+  it('설치 키: 없거나 틀리면 막고, 맞으면 들어온다', async () => {
+    expect((await new Client('o@co.kr').call('POST', '/api/auth/setup', { token: 'x', email: 'o@co.kr' })).status).toBe(404);
+    env.SETUP_TOKEN = 'k'.repeat(32);
+    expect((await new Client('o@co.kr').call('POST', '/api/auth/setup', { token: 'bad', email: 'o@co.kr' })).status).toBe(403);
+    const o = new Client('o@co.kr');
+    expect((await o.call('POST', '/api/auth/setup', { token: 'k'.repeat(32), email: 'o@co.kr', name: '대표' })).status).toBe(200);
+    expect((await o.call('GET', '/api/me')).status).toBe(200);
+  });
+});
