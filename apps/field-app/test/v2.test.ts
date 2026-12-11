@@ -226,13 +226,11 @@ describe('링크 로그인은 그 회사 하나로 묶인다(남의 계정 가�
     const r = await atk.call('POST', '/api/invites', { email: 'boss@co.kr', role: 'viewer', siteIds: [] });
     const token = new URL(r.data.link).searchParams.get('invite')!;
     const victim = new Client('boss@co.kr');
-    expect((await victim.call('POST', '/api/auth/link', { invite: token })).status).toBe(200);
-    const me = (await victim.call('GET', '/api/me')).data;
-    expect(me.orgs.map((o: any) => o.id)).toEqual([evilOrg]);
-    expect((await victim.call('POST', '/api/me/org', { orgId: org })).status).toBe(403);
-    expect((await victim.call('POST', `/api/decisions/${dec.id ?? dec.decision?.id}/decide`, { status: 'go' })).status).toBe(403);
-    expect((await victim.call('GET', '/api/overview')).data.orgs.every((o: any) => o.id !== org)).toBe(true);
-    expect((await victim.call('POST', '/api/orgs', { name: 'x' })).status).toBe(403);
+    // 14회차: 다른 회사에 있는 사람의 이메일 링크로는 아예 못 들어온다(본인 로그인 상태에서만 합류)
+    expect((await victim.call('POST', '/api/auth/link', { invite: token })).status).toBe(403);
+    expect((await victim.call('GET', '/api/me')).status).toBe(401);
+    void evilOrg;
+    expect((await victim.call('POST', `/api/decisions/${dec.id ?? dec.decision?.id}/decide`, { status: 'go' })).status).toBe(401);
     // 원래 대표 세션은 그대로 결정할 수 있다
     expect((await owner.call('POST', `/api/decisions/${dec.id ?? dec.decision?.id}/decide`, { status: 'go' })).status).toBe(200);
   });
@@ -557,6 +555,38 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
     expect(autoTags('교육 끝나고 나오다 비계에서 추락 사망')).toContain('안전');
     expect(autoTags('양식 출력하다 감전')).toContain('안전');
     expect(autoTags('감전 예방 교육 실시')).not.toContain('안전');
+  });
+
+
+  it('14회차: 남의 이메일 링크로 높은 등급 행세 막음, 승인자 저장이 새 직원 배정을 안 지움, 긴 날 사고 줄 받음, 외국어 사고·신분증', async () => {
+    const { owner, s1 } = await setup();
+    // 관리자를 들이고, 관리자가 소유자 이메일로 링크를 만들어도 소유자로 못 들어옴
+    const ra = await owner.call('POST', '/api/invites', { email: 'adm@co.kr', role: 'admin' });
+    const adm = new Client('adm@co.kr');
+    expect((await adm.call('POST', '/api/auth/link', { invite: new URL(ra.data.link).searchParams.get('invite') })).status).toBe(200);
+    const ownerEmail = (await owner.call('GET', '/api/me')).data.me.email;
+    const rx = await adm.call('POST', '/api/invites', { email: ownerEmail, role: 'member', siteIds: [s1] });
+    if (rx.status === 200) expect((await new Client('x').call('POST', '/api/auth/link', { invite: new URL(rx.data.link).searchParams.get('invite') })).status).toBe(403);
+    // 승인자 저장: 화면에 없던 사람 배정은 그대로
+    const rm = await owner.call('POST', '/api/invites', { name: '새직원', role: 'member', siteIds: [s1] });
+    const nw = new Client('n');
+    expect((await nw.call('POST', '/api/auth/link', { invite: new URL(rm.data.link).searchParams.get('invite') })).status).toBe(200);
+    expect((await owner.call('PUT', `/api/sites/${s1}/members`, { members: [], shown: [] })).status).toBe(200);
+    expect((await nw.call('POST', '/api/dailies', { siteId: s1, raw: '첫날 배관 정리' })).status).toBe(200);
+    // 긴 날: 4만 자 가까이 차도 사고 줄은 받음
+    const big = '배선 정리 '.repeat(900);
+    for (let i = 0; i < 9; i++) await nw.call('POST', '/api/dailies', { siteId: s1, raw: big.slice(0, 3990) });
+    const acc = await nw.call('POST', '/api/dailies', { siteId: s1, raw: '사다리에서 떨어져 손목 골절 병원 이송' });
+    expect(acc.status).toBe(200);
+    expect(acc.data.tags).toContain('안전');
+    expect(autoTags('Technician fell off ladder at B1, head bleeding')).toContain('안전');
+    expect(autoTags('配电箱触电 手麻 去医院了')).toContain('안전');
+    expect(autoTags('Bị ngã từ giàn giáo, gãy chân')).toContain('안전');
+    expect(autoTags('fire alarm panel install done')).not.toContain('안전');
+    expect(autoTags('화상 회의로 감리 협의')).not.toContain('안전');
+    for (const t of ['passport M12345678', 'hộ chiếu số C1234567', '门禁密码 5823', 'CCCD 012345678901', 'NAS 접속 admin / Pass1234', '880214 남자 1 로 시작', '차단기 0909 누르면 열림', '도어락 ①②③④', '九零零一零一 五一二三四五六', '불교 신자라', '기초수급 대상'])
+      expect(findSensitive(t).length, t).toBeGreaterThan(0);
+    for (const t of ['UTP cat6 / 1000m', '차단기 1200A 교체', '보관함 2개 설치', '주간/야간 2교대']) expect(findSensitive(t), t).toEqual([]);
   });
 
 });

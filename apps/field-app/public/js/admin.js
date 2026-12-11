@@ -109,7 +109,7 @@ async function adminSites(ad) {
       <div class="btns"><button class="small main" data-save>저장</button></div>`;
     box.querySelector('[data-save]').addEventListener('click', async () => {
       const list = [...box.querySelectorAll('tr[data-u]')].filter((tr) => tr.querySelector('[data-in]').checked || tr.querySelector('[data-ap]').checked).map((tr) => ({ userId: tr.dataset.u, canApprove: tr.querySelector('[data-ap]').checked }));
-      try { await api('PUT', `/api/sites/${sid}/members`, { members: list }); toast('저장했습니다.'); box.innerHTML = ''; } catch (er) { toast(er.message); }
+      try { await api('PUT', `/api/sites/${sid}/members`, { members: list, shown: [...box.querySelectorAll('tr[data-u]')].map((tr) => tr.dataset.u) }); toast('저장했습니다.'); box.innerHTML = ''; } catch (er) { toast(er.message); }
     });
   }));
 }

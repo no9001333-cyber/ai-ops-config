@@ -76,11 +76,12 @@ export async function summaryAlerts(env: Env) {
     const since = new Date(Date.now() - 864e5).toISOString();
     const lateSafe = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies WHERE org_id=? AND day<? AND (created_at>=? OR (updated_at>=? AND state<>'approved')) AND hidden=0 AND tags LIKE '%안전%'`).bind(o.id, day, since, since).first<any>()).n;
     const safety = got.filter((g: any) => String(g.tags).includes('안전')).length + lateSafe;
-    const dec = await env.DB.prepare(`SELECT COUNT(*) AS n FROM decisions WHERE org_id=? AND status IN ('pending','hold')`).bind(o.id).first<any>();
+    const dec = await env.DB.prepare(`SELECT SUM(status='pending') AS n, SUM(status='hold') AS h FROM decisions WHERE org_id=? AND status IN ('pending','hold')`).bind(o.id).first<any>();
     const parts = [`일보 들어온 현장 ${wrote.size}/${sites.length}`];
     if (pending) parts.push(`확인 대기 ${pending}`);
     if (safety) parts.push(`안전 ${safety}`);
-    if (dec.n) parts.push(`결정 대기 ${dec.n}`);
+    if (dec?.n) parts.push(`결정 대기 ${dec.n}`);
+    if (dec?.h) parts.push(`보류 ${dec.h}`);
     if (missing.length) parts.push(`안 들어온 현장: ${missing.slice(0, 3).join(', ')}${missing.length > 3 ? ` 외 ${missing.length - 3}` : ''}`);
     await notify(env, o.id, ['owner'], { title: `[오늘 요약] ${o.name}`, body: parts.join(' · '), url: '/#home', tag: 'sum-' + o.id }, 'summary', `sum:${o.id}:${day}`);
   }

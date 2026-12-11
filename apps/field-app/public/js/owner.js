@@ -6,7 +6,7 @@ export async function viewOverview(focusId = '') {
   V.innerHTML = '<p class="empty">불러오는 중…</p>';
   const [ov, ps] = await Promise.all([api('GET', '/api/overview'), pushState().catch(() => 'unsupported')]);
   const all = ov.orgs;
-  const nDec = all.reduce((a, o) => a + o.decisions.filter((d) => d.status !== 'hold').length, 0);
+  const nDec = all.reduce((a, o) => a + (o.decisionsPending ?? o.decisions.filter((d) => d.status !== 'hold').length), 0);
   const nSafe = all.reduce((a, o) => a + (o.safetyTotal ?? o.signals.filter((s) => s.tags.includes('안전')).length), 0);
   const nDl = all.reduce((a, o) => a + (o.dueSoon ?? o.deadlines.filter((d) => (dday(d.due) ?? 9) <= 1).length), 0);
   const nMiss = all.reduce((a, o) => a + o.missing.length, 0);

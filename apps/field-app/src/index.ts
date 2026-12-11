@@ -161,10 +161,25 @@ app.post('/api/auth/handoff/redeem', async (c) => {
   return c.json({ ok: true });
 });
 
+// 이미 있는 사람의 이메일로 만든 링크: 남이 그 사람으로 들어가는 길이 되지 않게(관리자가 대표 이메일로 초대 → 대표 행세 막기)
+async function linkGuard(c: C, inv: any) {
+  const u = await c.env.DB.prepare('SELECT id FROM users WHERE email=?').bind(inv.email).first<any>();
+  if (!u || u.id === inv.created_by) return;
+  // 본인이 이미 로그인한 휴대폰에서 연 링크면 통과(새 회사 합류)
+  const sid = getCookie(c, COOKIE);
+  if (sid) { const s = await c.env.DB.prepare('SELECT user_id, expires_at FROM sessions WHERE id_hash=?').bind(await sha256(sid)).first<any>(); if (s && s.user_id === u.id && Date.parse(s.expires_at) > Date.now()) return; }
+  const other = await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM members WHERE user_id=? AND status='active' AND org_id<>?`).bind(u.id, inv.org_id).first<any>();
+  if (other?.n) throw new HttpError(403, '다른 회사에도 있는 계정이라 이 링크로는 들어올 수 없습니다. 본인 휴대폰에서 로그인한 상태로 링크를 열어 주세요.');
+  const here = await c.env.DB.prepare(`SELECT role, status FROM members WHERE org_id=? AND user_id=?`).bind(inv.org_id, u.id).first<any>();
+  const by = await c.env.DB.prepare(`SELECT role FROM members WHERE org_id=? AND user_id=? AND status='active'`).bind(inv.org_id, inv.created_by).first<any>();
+  if (here?.status === 'active' && (!by || (by.role !== 'owner' && ROLE_RANK[here.role as Role] >= ROLE_RANK[by.role as Role]))) throw new HttpError(403, '같은 등급 이상인 사람의 계정으로는 이 링크로 들어올 수 없습니다.');
+}
+
 // 초대·로그인 링크 자체로 로그인(문자·카톡으로 받은 일회용 링크). 메일 서비스 없이도 쓸 수 있다.
 app.post('/api/auth/link', async (c) => {
   const b = await body(c);
   const inv = await validInvite(c, str(b.invite, 100, '링크'));
+  await linkGuard(c, inv);
   return loginAs(c, inv.email, inv.name || b.name, b.invite, true);
 });
 
@@ -180,6 +195,13 @@ app.post('/api/auth/setup', async (c) => {
   const email = str(b.email, 200, '이메일').toLowerCase();
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw bad('이메일 형식을 확인해 주세요.');
   return loginAs(c, email, b.name);
+});
+
+// 저장이 실패하면 잡아 둔 clientId 자리를 놓는다(보관함이 다시 보낼 수 있게)
+app.use('/api/*', async (c, next) => {
+  await next();
+  const k = (c as any).get('clientClaim');
+  if (k && (c.error || c.res.status >= 400)) await c.env.DB.prepare(`DELETE FROM client_ids WHERE org_id=? AND client_id=? AND target=''`).bind(k[0], k[1]).run();
 });
 
 // ───────── 세션·권한 확인(매 요청마다 구성원 상태를 다시 본다 → 회수 즉시 반영) ─────────
@@ -443,9 +465,14 @@ app.put('/api/sites/:id/members', async (c) => {
   const list: { userId: string; canApprove: boolean }[] = Array.isArray(b.members) ? b.members : [];
   const valid = new Set((await c.env.DB.prepare(`SELECT user_id FROM members WHERE org_id=? AND status='active'`).bind(m.orgId).all<any>()).results.map((r) => r.user_id));
   for (const x of list) if (!valid.has(x.userId)) throw bad('회사 구성원이 아닌 사람이 있습니다.');
+  // shown = 화면에 보였던 사람. 있으면 그 사람들만 바꾼다(상자를 연 뒤 링크로 들어온 직원·관리자 배정이 지워지지 않게)
+  const shown: string[] | null = Array.isArray(b.shown) ? b.shown.filter((x: unknown) => typeof x === 'string').slice(0, 2000) : null;
+  const keep = new Set(list.map((x) => x.userId));
   await c.env.DB.batch([
-    c.env.DB.prepare('DELETE FROM site_members WHERE site_id=?').bind(siteId),
-    ...list.map((x) => c.env.DB.prepare('INSERT INTO site_members (site_id,user_id,can_approve) VALUES (?,?,?)').bind(siteId, x.userId, x.canApprove ? 1 : 0)),
+    ...(shown
+      ? shown.filter((u) => !keep.has(u)).map((u) => c.env.DB.prepare('DELETE FROM site_members WHERE site_id=? AND user_id=?').bind(siteId, u))
+      : [c.env.DB.prepare('DELETE FROM site_members WHERE site_id=?').bind(siteId)]),
+    ...list.map((x) => c.env.DB.prepare('INSERT INTO site_members (site_id,user_id,can_approve) VALUES (?,?,?) ON CONFLICT(site_id,user_id) DO UPDATE SET can_approve=excluded.can_approve').bind(siteId, x.userId, x.canApprove ? 1 : 0)),
   ]);
   await audit(c.env, m.orgId, c.get('me').id, 'site.members', siteId, `${list.length}명`);
   return c.json({ ok: true });
@@ -496,7 +523,7 @@ app.get('/api/dailies', async (c) => {
 });
 
 function dailyFields(b: Record<string, any>, items: string[]) {
-  const raw = str(b.raw, 12000, '일보 내용');
+  const raw = str(b.raw, 40000, '일보 내용');
   const summary: Record<string, string> = {};
   const src = b.summary && typeof b.summary === 'object' ? b.summary : {};
   for (const it of items) if (typeof src[it] === 'string' && src[it].trim()) summary[it] = src[it].trim().slice(0, 1000);
@@ -546,12 +573,21 @@ function tagList(explicit: unknown, ...texts: string[]) {
 }
 async function seenClient(c: C, orgId: string, clientId: unknown): Promise<string | null> {
   if (typeof clientId !== 'string' || !/^[\w-]{8,64}$/.test(clientId)) return null;
-  const r = await c.env.DB.prepare('SELECT target FROM client_ids WHERE org_id=? AND client_id=?').bind(orgId, clientId).first<any>();
-  return r ? r.target : null;
+  // 같은 글을 동시에 여러 번 보내도 한 번만: 먼저 자리를 잡고(target=''), 잡지 못하면 앞 요청 결과를 돌려준다
+  const ins = await c.env.DB.prepare(`INSERT OR IGNORE INTO client_ids (org_id,client_id,target) VALUES (?,?,'')`).bind(orgId, clientId).run();
+  if (ins.meta.changes) { (c as any).set('clientClaim', [orgId, clientId]); return null; }
+  for (let i = 0; i < 20; i++) {
+    const r = await c.env.DB.prepare('SELECT target FROM client_ids WHERE org_id=? AND client_id=?').bind(orgId, clientId).first<any>();
+    if (!r) return seenClient(c, orgId, clientId); // 앞 요청이 실패해 자리를 놓음 → 이번 요청이 저장
+    if (r.target) return r.target;
+    await new Promise((res) => setTimeout(res, 150));
+  }
+  throw new HttpError(503, '같은 글을 저장하는 중입니다. 잠시 뒤 다시 보내 주세요.');
 }
 async function rememberClient(c: C, orgId: string, clientId: unknown, target: string) {
   if (typeof clientId !== 'string' || !/^[\w-]{8,64}$/.test(clientId)) return;
-  await c.env.DB.prepare('INSERT OR IGNORE INTO client_ids (org_id,client_id,target) VALUES (?,?,?)').bind(orgId, clientId, target).run();
+  await c.env.DB.prepare(`INSERT INTO client_ids (org_id,client_id,target) VALUES (?,?,?) ON CONFLICT DO UPDATE SET target=excluded.target`).bind(orgId, clientId, target).run();
+  (c as any).set('clientClaim', null);
 }
 /** 오늘(그날) 내 일보를 찾거나 만든다. 한 사람·한 현장·하루 = 일보 1건, 더 말하면 덧붙인다. */
 async function dayDaily(c: C, orgId: string, siteId: string, day: string, authorId: string) {
@@ -572,7 +608,8 @@ async function saveDaily(c: C, siteId: string, day: string, text: string, tagsIn
     // 승인된 날에 덧붙이면 같은 일보에 이어 쓰고 다시 확인 대기로(하루 한 장 유지). 지난 날짜에 덧붙인 줄은 날짜·시각을 남긴다.
     if (cur.state === 'approved') await c.env.DB.prepare('INSERT INTO daily_revisions (id,daily_id,raw,state,reviewed_at,saved_by,saved_at) VALUES (?,?,?,?,?,?,?)').bind(newId('r_'), cur.id, cur.raw, cur.state, cur.reviewed_at, me.id, t).run();
     const line = (day === kstDay() ? `[${kstTime()}] ` : `[${kstDay().slice(5)} ${kstTime()} 추가] `) + text;
-    if (String(cur.raw || '').length + line.length + 1 > 12000) throw bad('오늘 일보가 너무 깁니다. 관리자에게 문의해 주세요.');
+    // 긴 날(말로 여러 번)도 4만 자까지. 사고·안전 줄은 넘어도 받는다(사고가 길이 때문에 버려지지 않게)
+    if (String(cur.raw || '').length + line.length + 1 > 40000 && !autoTags(text).includes('안전') && !(Array.isArray(tagsIn) && tagsIn.includes('안전'))) throw bad('오늘 일보가 너무 깁니다. 내일 날짜로 이어 쓰거나 관리자에게 알려 주세요.');
     // 덧붙이기는 DB 안에서 한 번에(두 휴대폰·보관함 동시 전송에도 줄이 사라지지 않게)
     await c.env.DB.prepare(`UPDATE dailies SET raw=CASE WHEN raw IS NULL OR raw='' THEN ? ELSE raw || char(10) || ? END, state='pending', updated_at=? WHERE id=?`).bind(line, line, t, cur.id).run();
     // 표시는 저장된 전체 글로 다시 계산하고, 그 사이 글이 바뀌었으면 다시(낙관적 갱신)
@@ -1164,8 +1201,9 @@ app.get('/api/overview', async (c) => {
       GROUP BY u.id ORDER BY site, u.name`).bind(o.id, today).all<any>()).results;
     // 순서: 늦게 올린 사고(놓치기 쉬움) → 오늘 사고 → 나머지 신호
     // 사고 먼저, 그 안에서는 가장 최근에 쓰인 것부터(첫날 새 사고가 잘리지 않게)
-    const rank = (x: any) => (x.tags.includes('안전') ? 2 : 0);
-    const signalsAll = [...got, ...late].filter((g: any) => g.tags).map((g: any) => ({ id: g.id, site: g.site, at: g.updated_at || '', tags: String(g.tags).split(',').filter(Boolean), preview: (() => { const ls = g.raw.split('\n'); const hot = ls.filter((l: string) => autoTags(l).includes('안전')); return (hot.length ? hot.slice(-2) : ls.slice(-2)).join(' / '); })().replace(/\[\d{2}:\d{2}\]\s*/g, '').slice(-160) }))
+    // 승인 등으로 처리된 건은 아래로(승인하며 바뀐 시각이 새 사고를 밀어내지 않게)
+    const rank = (x: any) => (x.tags.includes('안전') ? 2 : 0) + (x.state !== 'approved' ? 1 : 0);
+    const signalsAll = [...got, ...late].filter((g: any) => g.tags).map((g: any) => ({ id: g.id, site: g.site, at: g.updated_at || '', state: g.state, tags: String(g.tags).split(',').filter(Boolean), preview: (() => { const ls = g.raw.split('\n'); const hot = ls.filter((l: string) => autoTags(l).includes('안전')); return (hot.length ? hot.slice(-2) : ls.slice(-2)).join(' / '); })().replace(/\[\d{2}:\d{2}\]\s*/g, '').slice(-160) }))
       .sort((a: any, b: any) => rank(b) - rank(a) || (b.at > a.at ? 1 : b.at < a.at ? -1 : 0));
     const signals = signalsAll.slice(0, 60);
     const safetyTotal = got.filter((g: any) => String(g.tags).includes('안전')).length + lateTotal;
@@ -1183,7 +1221,7 @@ app.get('/api/overview', async (c) => {
     const pending = (await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies WHERE org_id=? AND state='pending' AND hidden=0`).bind(o.id).first<any>()).n;
     out.push({ id: o.id, name: o.name, role: o.role, canDecide: o.role === 'owner', sites: sites.length, wrote: wrote.size,
       missing: sites.filter((s: any) => !wrote.has(s.id)).map((s: any) => s.name), pending, signals, decisions, deadlines,
-      decisionsTotal: decAll.length, deadlinesTotal: dlAll.length, overdue: overdue.length,
+      decisionsTotal: decAll.length, decisionsPending: decAll.filter((d: any) => d.status === 'pending').length, deadlinesTotal: dlAll.length, overdue: overdue.length,
       signalsTotal: got.filter((g: any) => g.tags).length + lateTotal, safetyTotal, dueSoon, decidedToday, quietPeople: quiet.slice(0, 30).map((q: any) => `${q.site} ${q.name}`), quietTotal: quiet.length });
   }
   return c.json({ today, orgs: out });
