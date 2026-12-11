@@ -9,3 +9,4 @@
 *token*
 *secret*
 *.local.txt
+__pycache__/
