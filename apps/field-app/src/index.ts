@@ -131,7 +131,7 @@ async function validInvite(c: C, token: unknown) {
 app.post('/api/auth/link', async (c) => {
   const b = await body(c);
   const inv = await validInvite(c, str(b.invite, 100, '링크'));
-  return loginAs(c, inv.email, (typeof b.name === 'string' && b.name.trim()) ? b.name : inv.name, b.invite, true);
+  return loginAs(c, inv.email, inv.name || b.name, b.invite, true);
 });
 
 // 최초 소유자 들어오기: 서버 비밀값 SETUP_TOKEN 을 아는 사람만. 소유자가 휴대폰을 바꿨을 때 복구용으로도 쓴다.
@@ -702,7 +702,7 @@ app.get('/api/members', async (c) => {
   const m = mem(c, 'admin');
   const rows = (await c.env.DB.prepare(`SELECT u.id, u.name, u.email, m.role, m.status, m.title, m.created_at, m.removed_at FROM members m JOIN users u ON u.id=m.user_id WHERE m.org_id=? ORDER BY m.status, m.role DESC, u.name`)
     .bind(m.orgId).all<any>()).results;
-  const invites = (await c.env.DB.prepare(`SELECT email, name, role, expires_at FROM invites WHERE org_id=? AND used_at IS NULL AND expires_at>? ORDER BY expires_at DESC`)
+  const invites = (await c.env.DB.prepare(`SELECT substr(token_hash,1,16) AS k, email, name, role, expires_at FROM invites WHERE org_id=? AND used_at IS NULL AND expires_at>? ORDER BY expires_at DESC`)
     .bind(m.orgId, nowIso()).all<any>()).results;
   return c.json({ members: rows, invites });
 });
@@ -734,6 +734,23 @@ app.post('/api/invites', async (c) => {
     `${m.orgName}에서 현장 업무 앱에 초대했습니다.\n아래 링크를 휴대폰에서 열면 바로 들어옵니다(7일 안, 한 번만).\n${link}`);
   await audit(c.env, m.orgId, c.get('me').id, 'invite.create', email, role);
   return c.json({ ok: true, link, mailed });
+});
+
+// 사용 전 초대: 링크 잃어버림 → 새 링크(옛 것은 무효), 잘못 보냄 → 취소
+app.post('/api/invites/:k/:act', async (c) => {
+  const m = mem(c, 'admin');
+  const act = c.req.param('act');
+  if (!['renew', 'cancel'].includes(act)) throw new HttpError(404, '없는 기능입니다.');
+  const inv = await c.env.DB.prepare(`SELECT * FROM invites WHERE org_id=? AND substr(token_hash,1,16)=? AND used_at IS NULL`).bind(m.orgId, c.req.param('k')).first<any>();
+  if (!inv) throw new HttpError(404, '초대를 찾을 수 없습니다(이미 쓰였거나 취소됨).');
+  if ((inv.role === 'admin' || inv.role === 'owner') && m.role !== 'owner') throw new HttpError(403, '관리자·소유자 초대는 소유자만 바꿀 수 있습니다.');
+  await c.env.DB.prepare('DELETE FROM invites WHERE token_hash=?').bind(inv.token_hash).run();
+  await audit(c.env, m.orgId, c.get('me').id, 'invite.' + act, inv.email, inv.role);
+  if (act === 'cancel') return c.json({ ok: true });
+  const token = randomToken(24);
+  await c.env.DB.prepare('INSERT INTO invites (token_hash,org_id,email,role,site_ids,created_by,expires_at,name,title) VALUES (?,?,?,?,?,?,?,?,?)')
+    .bind(await sha256(token), m.orgId, inv.email, inv.role, inv.site_ids, c.get('me').id, new Date(Date.now() + 7 * 864e5).toISOString(), inv.name, inv.title).run();
+  return c.json({ ok: true, link: `${new URL(c.req.url).origin}/?invite=${token}` });
 });
 
 // 기존 구성원에게 다시 로그인 링크(휴대폰 바꿈·로그아웃). 등급은 그대로.
@@ -1048,6 +1065,8 @@ app.get('/api/overview', async (c) => {
   for (const o of orgs) {
     const sites = (await c.env.DB.prepare(`SELECT id, name FROM sites WHERE org_id=? AND state='active' ORDER BY name`).bind(o.id).all<any>()).results;
     const got = (await c.env.DB.prepare(`SELECT d.id, d.site_id, d.state, d.tags, d.raw, s.name AS site FROM dailies d JOIN sites s ON s.id=d.site_id WHERE d.org_id=? AND d.day=? AND d.hidden=0`).bind(o.id, today).all<any>()).results;
+    // 지난 날짜로 오늘 올라온 안전 건도 대표 한 장에(날짜 보완·늦은 보고)
+    const late = (await c.env.DB.prepare(`SELECT d.id, d.site_id, d.state, d.tags, d.raw, d.day, s.name || ' (' || substr(d.day,6) || ')' AS site FROM dailies d JOIN sites s ON s.id=d.site_id WHERE d.org_id=? AND d.day<? AND d.updated_at>=? AND d.hidden=0 AND d.tags LIKE '%안전%' LIMIT 20`).bind(o.id, today, new Date(Date.now() - 864e5).toISOString()).all<any>()).results;
     const active = new Set(sites.map((s: any) => s.id));
     const wrote = new Set(got.map((g: any) => g.site_id).filter((x: string) => active.has(x)));
     // 사람 단위: 진행 현장에 배정된 직원 중 오늘 안 쓴 사람(현장 하나에 여럿이면 현장 단위로는 안 보임)
@@ -1056,7 +1075,7 @@ app.get('/api/overview', async (c) => {
         JOIN members mm ON mm.org_id=s.org_id AND mm.user_id=sm.user_id AND mm.status='active' AND mm.role='member'
       WHERE s.org_id=? AND s.state='active' AND NOT EXISTS (SELECT 1 FROM dailies d WHERE d.org_id=s.org_id AND d.author_id=sm.user_id AND d.day=? AND d.hidden=0)
       GROUP BY u.id ORDER BY site, u.name`).bind(o.id, today).all<any>()).results;
-    const signalsAll = got.filter((g: any) => g.tags).map((g: any) => ({ id: g.id, site: g.site, tags: String(g.tags).split(',').filter(Boolean), preview: (() => { const ls = g.raw.split('\n'); const hot = ls.filter((l: string) => autoTags(l).includes('안전')); return (hot.length ? hot.slice(-2) : ls.slice(-2)).join(' / '); })().replace(/\[\d{2}:\d{2}\]\s*/g, '').slice(-160) }))
+    const signalsAll = [...got, ...late].filter((g: any) => g.tags).map((g: any) => ({ id: g.id, site: g.site, tags: String(g.tags).split(',').filter(Boolean), preview: (() => { const ls = g.raw.split('\n'); const hot = ls.filter((l: string) => autoTags(l).includes('안전')); return (hot.length ? hot.slice(-2) : ls.slice(-2)).join(' / '); })().replace(/\[\d{2}:\d{2}\]\s*/g, '').slice(-160) }))
       .sort((a: any, b: any) => (b.tags.includes('안전') ? 1 : 0) - (a.tags.includes('안전') ? 1 : 0));
     const signals = signalsAll.slice(0, 30);
     const decAll = (await c.env.DB.prepare(`SELECT id, title, due, detail, status FROM decisions WHERE org_id=? AND status IN ('pending','hold') ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, CASE WHEN due='' THEN 1 ELSE 0 END, due, created_at`).bind(o.id).all<any>()).results;

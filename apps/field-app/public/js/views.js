@@ -63,7 +63,7 @@ export async function viewMe() {
   renderNav('me');
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
   V.innerHTML = `<h2>내 정보</h2><div class="card"><form id="pf"><label for="pn">이름</label><input id="pn" value="${esc(S.me.name)}" maxlength="40"><div class="btns"><button class="small">저장</button></div></form>
-    <p class="meta">${esc(S.me.email)}</p></div>
+    ${S.me.email.endsWith('@link.local') ? '<p class="meta">링크로 들어온 계정입니다. 로그아웃하거나 휴대폰을 바꾸면 관리자에게 새 링크를 받아야 합니다.</p>' : `<p class="meta">${esc(S.me.email)}</p>`}</div>
     ${S.orgs.length > 1 ? `<div class="card"><label for="og">회사 바꾸기</label><select id="og">${S.orgs.map((o) => `<option value="${esc(o.id)}" ${o.id === S.org.orgId ? 'selected' : ''}>${esc(o.name)} · ${ROLE[o.role]}</option>`).join('')}</select></div>` : ''}
     ${standalone ? '' : `<div class="card"><b>휴대폰 홈 화면에 설치</b><p class="meta">아이폰: 사파리 아래 공유 버튼 → "홈 화면에 추가". 안드로이드: 크롬 메뉴(⋮) → "앱 설치" 또는 "홈 화면에 추가". 설치하면 앱처럼 열리고, 연결이 끊겨도 일보를 보관했다가 보냅니다.</p>${S.install ? '<div class="btns"><button id="ins" class="main">지금 설치</button></div>' : ''}</div>`}
     <div class="card"><b>휴대폰 알림</b><p class="meta" id="pst">확인 중…</p><div class="btns" id="pbt"></div></div>
@@ -76,6 +76,6 @@ export async function viewMe() {
   $('#pf').addEventListener('submit', async (e) => { e.preventDefault(); try { await api('PATCH', '/api/me', { name: $('#pn').value }); S.me.name = $('#pn').value; toast('저장했습니다.'); } catch (er) { toast(er.message); } });
   $('#og')?.addEventListener('change', async (e) => { await api('POST', '/api/me/org', { orgId: e.target.value }); await loadMe(); location.hash = ''; route(); });
   $('#ins')?.addEventListener('click', async () => { S.install.prompt(); S.install = null; });
-  $('#lo').addEventListener('click', logout);
+  $('#lo').addEventListener('click', () => { if (S.me.email.endsWith('@link.local') && !confirm('로그아웃하면 관리자에게 새 링크를 받아야 다시 들어옵니다. 로그아웃할까요?')) return; logout(); });
 }
 

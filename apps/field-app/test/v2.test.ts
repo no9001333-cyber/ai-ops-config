@@ -413,4 +413,24 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
     const ok = corpus.filter(([t, s]) => autoTags(t).includes('안전') === s).length;
     expect(ok / corpus.length).toBeGreaterThan(0.95);
   });
+  it('8회차: 초대 새 링크·취소, 이름은 초대 때 것 유지, 지난 날짜 안전 건도 대표 한 장에, 날씨 경보 작업중지는 안전 아님', async () => {
+    const { owner, s1 } = await setup();
+    const r = await owner.call('POST', '/api/invites', { name: '김반장', title: '반장', role: 'member', siteIds: [s1] });
+    const k = (await owner.call('GET', '/api/members')).data.invites[0].k;
+    const nw = await owner.call('POST', `/api/invites/${k}/renew`);
+    expect(nw.status).toBe(200);
+    const oldTok = new URL(r.data.link).searchParams.get('invite');
+    expect((await new Client('x').call('POST', '/api/auth/link', { invite: oldTok })).status).toBe(400);
+    const w = new Client('x');
+    await w.call('POST', '/api/auth/link', { invite: new URL(nw.data.link).searchParams.get('invite'), name: '딴이름' });
+    expect((await w.call('GET', '/api/me')).data.me.name).toBe('김반장');
+    await owner.call('POST', '/api/invites', { name: '잘못', role: 'member', siteIds: [s1] });
+    const k2 = (await owner.call('GET', '/api/members')).data.invites[0].k;
+    expect((await owner.call('POST', `/api/invites/${k2}/cancel`)).status).toBe(200);
+    expect((await owner.call('GET', '/api/members')).data.invites.length).toBe(0);
+    await w.call('POST', '/api/dailies', { siteId: s1, day: addDays(TODAY, -1), raw: '어제 3층에서 작업자 추락 병원 이송' });
+    const ov = (await owner.call('GET', '/api/overview')).data.orgs[0];
+    expect(ov.signals.some((x: any) => x.tags.includes('안전'))).toBe(true);
+    expect(autoTags('오전 폭우 경보 맨홀 작업 중지')).toEqual(['날씨']);
+  });
 });

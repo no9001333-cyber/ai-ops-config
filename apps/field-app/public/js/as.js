@@ -119,7 +119,7 @@ export async function viewAS(site) {
     try {
       const r = await sendOrKeep('visit', payload);
       let phone = r.saved === 'phone';
-      for (const p of st.photos) { const x = await sendOrKeep('photo', { siteId: site.id, caption: payload.place, clientId: uid() }, { blob: p.blob }); phone ||= x.saved === 'phone'; }
+      for (const p of st.photos) { const x = await sendOrKeep('photo', { siteId: site.id, day: payload.day, caption: payload.place, clientId: uid() }, { blob: p.blob }); phone ||= x.saved === 'phone'; }
       toast(phone ? '연결이 없어 휴대폰에 보관했습니다. 연결되면 저절로 보냅니다.' : `저장했습니다: ${payload.place}`);
       if (payload.day !== today()) store.set(mine('draft'), {}); // 지난 날 보완은 한 건 하고 오늘로 돌아옴
       store.set(key, {}); Object.assign(st, { result: 'done', noSign: '', arrived: nowHM(), photos: [] });

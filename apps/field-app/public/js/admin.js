@@ -17,11 +17,18 @@ export async function viewAdmin(tab) {
   if (tab === 'audit') return adminAudit(ad);
 }
 
+// 휴대폰 공유창(카톡·문자) → 안 되면 복사. 보낼 글을 같이 붙인다.
+export async function share(link, name = '') {
+  const text = `${name ? name + '님, ' : ''}현장일보 앱 링크입니다. 눌러서 들어오신 뒤 마이크 누르고 오늘 한 일 말하고 '올리기' 한 번이면 끝입니다.`;
+  try { if (navigator.share) { await navigator.share({ title: '현장일보', text, url: link }); return; } } catch (e) { if (e && e.name === 'AbortError') return; }
+  try { await navigator.clipboard.writeText(`${text}\n${link}`); toast('글과 링크를 복사했습니다. 카톡에 붙여 넣으세요.'); } catch { prompt('복사해서 보내세요', link); }
+}
+
 async function adminMembers(ad) {
   const { members, invites } = await api('GET', '/api/members');
   const roles = isOwner() ? ['owner', 'admin', 'member', 'viewer'] : ['member', 'viewer'];
   ad.innerHTML = `<details class="card" open><summary><b>초대하기</b></summary><form id="inv">
-    <div class="two"><div><label for="in">이름</label><input id="in" maxlength="40" placeholder="홍길동"></div><div><label for="it">직함</label><input id="it" maxlength="30" placeholder="반장"></div></div>
+    <div class="two"><div><label for="in">이름 (여러 명은 쉼표로)</label><input id="in" maxlength="400" placeholder="홍길동, 김철수"></div><div><label for="it">직함</label><input id="it" maxlength="30" placeholder="반장"></div></div>
     <div class="two"><div><label for="ie">이메일 (없으면 비워 두기)</label><input id="ie" type="email"></div><div><label for="ir">등급</label><select id="ir">${(isOwner() ? ['admin', 'member', 'viewer'] : ['member', 'viewer']).map((r) => `<option value="${r}" ${r === 'member' ? 'selected' : ''}>${ROLE[r]}</option>`).join('')}</select></div></div>
     <label>배정 현장 (직원은 고른 현장만 보고 씁니다)</label><div class="chips" id="isites" style="flex-wrap:wrap">${S.sites.map((s) => `<button type="button" data-s="${esc(s.id)}" aria-pressed="false">${esc(s.name)}</button>`).join('')}</div>
     <div class="btns"><button class="main">초대 링크 만들기</button></div><div id="il"></div></form></details>
@@ -29,15 +36,36 @@ async function adminMembers(ad) {
   <table><thead><tr><th>이름</th><th style="white-space:nowrap">등급</th><th></th></tr></thead><tbody>${members.map((m) => `<tr data-u="${esc(m.id)}"><td>${esc(m.name)}<div class="meta">${m.email.endsWith("@link.local") ? "링크로 가입" : esc(m.email)}${m.status === 'removed' ? ' · 회수됨' : ''}</div></td>
     <td style="white-space:nowrap">${m.status === 'active' && m.id !== S.me.id && roles.includes(m.role) ? `<select data-role aria-label="등급">${roles.map((r) => `<option value="${r}" ${r === m.role ? 'selected' : ''}>${ROLE[r]}</option>`).join('')}</select>` : ROLE[m.role]}</td>
     <td><div style="display:flex;flex-direction:column;gap:4px;align-items:flex-end">${m.status === 'active' && (m.id === S.me.id || roles.includes(m.role)) ? '<button class="small" data-ln style="white-space:nowrap">링크</button> ' : ''}${m.status === 'active' && m.id !== S.me.id && roles.includes(m.role) ? '<button class="small" data-lo style="white-space:nowrap">로그인 끊기</button><button class="small stop" data-rm>빼기</button>' : ''}</div></td></tr>`).join('')}</tbody></table>
-  ${invites.length ? `<h3>사용 전 초대</h3>${invites.map((i) => `<div class="meta">${esc(i.name || (i.email.endsWith("@link.local") ? "링크" : i.email))} · ${ROLE[i.role]} · ${esc(i.expires_at.slice(0, 10))}까지</div>`).join('')}` : ''}`;
+  ${invites.length ? `<h3>사용 전 초대</h3>${invites.map((i) => `<div class="meta" data-k="${esc(i.k)}" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">${esc(i.name || (i.email.endsWith("@link.local") ? "링크" : i.email))} · ${ROLE[i.role]} · ${esc(i.expires_at.slice(0, 10))}까지 <button class="small" data-rn>새 링크</button><button class="small stop" data-cx>취소</button></div>`).join('')}` : ''}`;
+  ad.querySelectorAll('[data-k] button').forEach((b) => b.addEventListener('click', async () => {
+    const row = b.closest('[data-k]');
+    try {
+      const r = await api('POST', `/api/invites/${row.dataset.k}/${b.hasAttribute('data-rn') ? 'renew' : 'cancel'}`);
+      if (r.link) { await share(r.link, row.firstChild.textContent.trim()); row.innerHTML = `<input readonly value="${esc(r.link)}">`; } else { row.remove(); toast('초대를 취소했습니다.'); }
+    } catch (er) { toast(er.message); }
+  }));
   const picked = new Set();
   $('#isites').addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; const on = b.getAttribute('aria-pressed') !== 'true'; b.setAttribute('aria-pressed', on); on ? picked.add(b.dataset.s) : picked.delete(b.dataset.s); });
   $('#inv').addEventListener('submit', async (e) => {
     e.preventDefault();
     if ($('#ir').value === 'member' && !picked.size) { toast('직원은 일할 현장을 하나 이상 눌러 주세요.'); return; }
+    const names = $('#in').value.split(/[,，\n]/).map((x) => x.trim()).filter(Boolean);
+    if (names.length > 1) { // 여러 명 한 번에: 사람마다 링크 하나, 각자 보내기 버튼
+      if ($('#ie').value) { toast('여러 명은 이메일 없이 이름만 적어 주세요.'); return; }
+      const out = [];
+      for (const n of names.slice(0, 30)) {
+        try { const r = await api('POST', '/api/invites', { name: n, title: $('#it').value, role: $('#ir').value, siteIds: [...picked] }); out.push({ n, link: r.link }); }
+        catch (er) { out.push({ n, err: er.message }); }
+      }
+      $('#il').innerHTML = `<p class="ok">${out.filter((o) => o.link).length}명 링크를 만들었습니다. 사람마다 [보내기]를 눌러 카톡·문자로 보내세요(7일, 한 번만).</p>` +
+        out.map((o, i) => `<div class="meta" style="display:flex;gap:6px;align-items:center">${esc(o.n)} ${o.link ? `<button type="button" class="small" data-sh="${i}">보내기</button>` : `<span class="warn">${esc(o.err)}</span>`}</div>`).join('');
+      $('#il').querySelectorAll('[data-sh]').forEach((b) => b.addEventListener('click', () => { const o = out[+b.dataset.sh]; share(o.link, o.n); b.textContent = '보냄'; }));
+      return;
+    }
     try {
       const r = await api('POST', '/api/invites', { email: $('#ie').value, name: $('#in').value, title: $('#it').value, role: $('#ir').value, siteIds: [...picked] });
-      $('#il').innerHTML = `<p class="ok">${r.mailed ? '초대 메일을 보냈습니다. ' : ''}아래 링크를 문자·카톡으로 보내세요. 링크를 열면 바로 들어옵니다(7일, 한 번만).</p><p class="meta">보낼 글 예: "${esc($('#in').value || '')}님, 현장일보 앱 링크입니다. 눌러서 들어오신 뒤 마이크 누르고 오늘 한 일 말하고 '올리기' 한 번이면 끝입니다."</p><input readonly id="lk" value="${esc(r.link)}"><div class="btns"><button type="button" id="cp">링크 복사</button></div>`;
+      $('#il').innerHTML = `<p class="ok">${r.mailed ? '초대 메일을 보냈습니다. ' : ''}아래 링크를 문자·카톡으로 보내세요. 링크를 열면 바로 들어옵니다(7일, 한 번만).</p><p class="meta">보낼 글 예: "${esc($('#in').value || '')}님, 현장일보 앱 링크입니다. 눌러서 들어오신 뒤 마이크 누르고 오늘 한 일 말하고 '올리기' 한 번이면 끝입니다."</p><input readonly id="lk" value="${esc(r.link)}"><div class="btns"><button type="button" class="main" id="shr">카톡·문자로 보내기</button><button type="button" id="cp">링크 복사</button></div>`;
+      $('#shr').addEventListener('click', () => share(r.link, $('#in').value));
       $('#cp').addEventListener('click', async () => { try { await navigator.clipboard.writeText(r.link); toast('복사했습니다.'); } catch { $('#lk').select(); } });
     } catch (er) { $('#il').innerHTML = `<p class="warn">${esc(er.message)}</p>`; }
   });
