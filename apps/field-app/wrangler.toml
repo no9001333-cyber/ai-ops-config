@@ -1,0 +1,21 @@
+name = "field-app"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "field_app"
+database_id = "LOCAL_ONLY_REPLACE_ON_DEPLOY"
+migrations_dir = "migrations"
+
+[vars]
+APP_NAME = "현장일보"
+AI_MODEL = "claude-opus-5-5"
+DEV_MODE = "0"
+# 비밀값은 wrangler secret put 으로만 넣는다: ANTHROPIC_API_KEY, OTP_PEPPER, RESEND_API_KEY, MAIL_FROM
