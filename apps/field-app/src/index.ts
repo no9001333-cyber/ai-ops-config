@@ -97,10 +97,16 @@ async function loginAs(c: C, email: string, name: unknown, invite?: unknown, via
   if (invite) {
     const inv = await validInvite(c, invite);
     if (inv.email !== email) throw bad('초대받은 이메일로 로그인해 주세요.');
-    await c.env.DB.batch([
+    // 사용 횟수를 먼저 원자적으로 올린다(동시에 여러 번 눌러도 정해진 횟수만)
+    const claim = await c.env.DB.prepare(`UPDATE invites SET used_at=COALESCE(used_at, ?), uses=uses+1 WHERE token_hash=? AND (used_at IS NULL OR (role IN ('member','viewer') AND site_ids<>'[]' AND uses<3 AND used_at>?))`)
+      .bind(nowIso(), inv.token_hash, new Date(Date.now() - 864e5).toISOString()).run();
+    if (!claim.meta.changes) throw bad('링크가 만료되었거나 이미 쓰였습니다. 관리자에게 새 링크를 받아 주세요.');
+    // 이미 이 회사 구성원이면 등급·현장은 지금 것 그대로(링크를 다시 눌러 낮춘 등급·뺀 현장이 되돌아오지 않게)
+    const already = await c.env.DB.prepare(`SELECT status FROM members WHERE org_id=? AND user_id=?`).bind(inv.org_id, user.id).first<any>();
+    if (inv.used_at && already?.status !== 'active') throw bad('회사에서 빠진 계정입니다. 관리자에게 새 초대를 받아 주세요.');
+    if (!already || already.status !== 'active') await c.env.DB.batch([
       c.env.DB.prepare(`INSERT INTO members (org_id,user_id,role,status,created_at) VALUES (?,?,?,'active',?)
         ON CONFLICT(org_id,user_id) DO UPDATE SET role=CASE WHEN members.role='owner' AND members.status='active' THEN 'owner' ELSE excluded.role END, status='active', removed_at=NULL`).bind(inv.org_id, user.id, inv.role, nowIso()),
-      c.env.DB.prepare('UPDATE invites SET used_at=COALESCE(used_at, ?), uses=uses+1 WHERE token_hash=?').bind(nowIso(), inv.token_hash),
       ...(inv.title ? [c.env.DB.prepare('UPDATE members SET title=? WHERE org_id=? AND user_id=?').bind(inv.title, inv.org_id, user.id)] : []),
       ...parseJson<string[]>(inv.site_ids, []).map((sid) =>
         c.env.DB.prepare('INSERT OR IGNORE INTO site_members (site_id,user_id,can_approve) VALUES (?,?,0)').bind(sid, user.id)),
@@ -135,7 +141,7 @@ app.post('/api/auth/link/peek', async (c) => {
   const inv = await validInvite(c, str(b.invite, 100, '링크'));
   const o = await c.env.DB.prepare('SELECT name FROM orgs WHERE id=?').bind(inv.org_id).first<any>();
   const u = await c.env.DB.prepare('SELECT name FROM users WHERE email=?').bind(inv.email).first<any>();
-  return c.json({ org: o?.name || '', name: inv.name || u?.name || '' });
+  return c.json({ org: o?.name || '', name: inv.name || u?.name || '', role: inv.role });
 });
 
 app.post('/api/auth/handoff/redeem', async (c) => {
@@ -789,7 +795,10 @@ app.post('/api/invites/:k/:act', async (c) => {
   const inv = await c.env.DB.prepare(`SELECT * FROM invites WHERE org_id=? AND substr(token_hash,1,16)=?`).bind(m.orgId, c.req.param('k')).first<any>();
   if (!inv) throw new HttpError(404, '초대를 찾을 수 없습니다(이미 쓰였거나 취소됨).');
   if ((inv.role === 'admin' || inv.role === 'owner') && m.role !== 'owner') throw new HttpError(403, '관리자·소유자 초대는 소유자만 바꿀 수 있습니다.');
+  if (act === 'renew' && inv.used_at) throw bad('이미 들어온 사람입니다. 구성원 목록의 [링크]로 재로그인 링크를 만들어 주세요.');
   await c.env.DB.prepare('DELETE FROM invites WHERE token_hash=?').bind(inv.token_hash).run();
+  // 이미 쓴 초대를 취소하면 그 링크로 이 회사에 들어온 로그인도 끊는다(잘못 보낸 링크)
+  if (inv.used_at) await c.env.DB.prepare(`DELETE FROM sessions WHERE org_id=? AND user_id=(SELECT id FROM users WHERE email=?)`).bind(m.orgId, inv.email).run();
   await audit(c.env, m.orgId, c.get('me').id, 'invite.' + act, inv.email, inv.role);
   if (act === 'cancel') return c.json({ ok: true });
   const token = randomToken(24);
@@ -1114,7 +1123,7 @@ app.get('/api/overview', async (c) => {
     const sites = (await c.env.DB.prepare(`SELECT id, name FROM sites WHERE org_id=? AND state='active' ORDER BY name`).bind(o.id).all<any>()).results;
     const got = (await c.env.DB.prepare(`SELECT d.id, d.site_id, d.state, d.tags, d.raw, s.name AS site FROM dailies d JOIN sites s ON s.id=d.site_id WHERE d.org_id=? AND d.day=? AND d.hidden=0`).bind(o.id, today).all<any>()).results;
     // 지난 날짜로 오늘 올라온 안전 건도 대표 한 장에(날짜 보완·늦은 보고)
-    const late = (await c.env.DB.prepare(`SELECT d.id, d.site_id, d.state, d.tags, d.raw, d.day, s.name || ' (' || substr(d.day,6) || ')' AS site FROM dailies d JOIN sites s ON s.id=d.site_id WHERE d.org_id=? AND d.day<? AND d.updated_at>=? AND d.hidden=0 AND d.tags LIKE '%안전%' ORDER BY d.updated_at DESC LIMIT 30`).bind(o.id, today, new Date(Date.now() - 864e5).toISOString()).all<any>()).results;
+    const late = (await c.env.DB.prepare(`SELECT d.id, d.site_id, d.state, d.tags, d.raw, d.day, s.name || ' (' || substr(d.day,6) || ')' AS site FROM dailies d JOIN sites s ON s.id=d.site_id WHERE d.org_id=? AND d.day<? AND (d.created_at>=? OR (d.updated_at>=? AND d.state<>'approved')) AND d.hidden=0 AND d.tags LIKE '%안전%' ORDER BY d.created_at DESC LIMIT 30`).bind(o.id, today, new Date(Date.now() - 864e5).toISOString(), new Date(Date.now() - 864e5).toISOString()).all<any>()).results;
     const active = new Set(sites.map((s: any) => s.id));
     const wrote = new Set(got.map((g: any) => g.site_id).filter((x: string) => active.has(x)));
     // 사람 단위: 진행 현장에 배정된 직원 중 오늘 안 쓴 사람(현장 하나에 여럿이면 현장 단위로는 안 보임)

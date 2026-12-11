@@ -491,4 +491,33 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
       expect(findSensitive(t).length, t).toBeGreaterThan(0);
     for (const t of ['공동현관 호출 1203 눌러 들어감', '출입 번호 1203호', '견적 3500으로 조정']) expect(findSensitive(t), t).toEqual([]);
   });
+
+  it('12회차: 링크 동시 클릭은 3번까지, 다시 눌러도 낮춘 등급 유지, 쓴 초대 취소하면 로그인 끊김·새로 만들기 막음, 새 민감 변형', async () => {
+    const { owner, s1 } = await setup();
+    const rm = await owner.call('POST', '/api/invites', { name: '김기사', role: 'member', siteIds: [s1] });
+    const tm = new URL(rm.data.link).searchParams.get('invite')!;
+    const rs = await Promise.all([1, 2, 3, 4, 5].map((i) => new Client('c' + i).call('POST', '/api/auth/link', { invite: tm })));
+    expect(rs.filter((r) => r.status === 200).length).toBeLessThanOrEqual(3);
+    // 새 초대로 등급 낮춘 뒤 다시 눌러도 그대로
+    const r2 = await owner.call('POST', '/api/invites', { name: '이반장', role: 'member', siteIds: [s1] });
+    const t2 = new URL(r2.data.link).searchParams.get('invite')!;
+    const w = new Client('w');
+    expect((await w.call('POST', '/api/auth/link', { invite: t2 })).status).toBe(200);
+    const uid = (await w.call('GET', '/api/me')).data.me.id;
+    expect((await owner.call('PATCH', '/api/members/' + uid, { role: 'viewer' })).status).toBe(200);
+    expect((await new Client('w2').call('POST', '/api/auth/link', { invite: t2 })).status).toBe(200);
+    const after = (await owner.call('GET', '/api/members')).data.members.find((x: any) => x.id === uid);
+    expect(after.role).toBe('viewer');
+    // 쓴 초대: 새로 만들기는 막고, 취소하면 그 링크로 들어온 로그인이 끊김
+    const k = (await owner.call('GET', '/api/members')).data.invites.find((i: any) => i.name === '이반장').k;
+    expect((await owner.call('POST', `/api/invites/${k}/renew`)).status).toBe(400);
+    expect((await owner.call('POST', `/api/invites/${k}/cancel`)).status).toBe(200);
+    expect((await w.call('GET', '/api/me')).status).toBe(401);
+    for (const t of ['면허번호 서울 이삼 사오육칠팔구 공일', '팔팔0214 뒤 1공98765', '뒷자리 1 다음 234567', '앞 900101\n뒤 1234567'])
+      expect(findSensitive(t).length, t).toBeGreaterThan(0);
+    for (const t of ['1공구 101동 1203호 배관', '이사 일정 오일 교환', '첫자리 숫자 1 맞춰서 정렬']) expect(findSensitive(t), t).toEqual([]);
+    for (const t of ['끼임 방지 덮개 다시 달았음', '손 다침 사례 교육 자료 출력', '인터폰 버튼 눌림 현상 접점 청소']) expect(autoTags(t), t).not.toContain('안전');
+    expect(autoTags('소방 배관 용접 중 감지기 오작동 아니고 진짜 연기 났음')).toContain('안전');
+  });
+
 });
