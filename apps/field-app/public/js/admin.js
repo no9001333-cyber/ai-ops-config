@@ -57,7 +57,7 @@ async function adminMembers(ad) {
         try { const r = await api('POST', '/api/invites', { name: n, title: $('#it').value, role: $('#ir').value, siteIds: [...picked] }); out.push({ n, link: r.link }); }
         catch (er) { out.push({ n, err: er.message }); }
       }
-      $('#il').innerHTML = `<p class="ok">${out.filter((o) => o.link).length}명 링크를 만들었습니다. 사람마다 [보내기]를 눌러 카톡·문자로 보내세요(7일, 한 번만).</p>` +
+      $('#il').innerHTML = `<p class="ok">${out.filter((o) => o.link).length}명 링크를 만들었습니다. 사람마다 [보내기]를 눌러 그 사람에게만 카톡·문자로 보내세요(단톡방에 올리면 남이 대신 들어올 수 있음, 7일 안, 처음 연 뒤 하루 3번).</p>` +
         out.map((o, i) => `<div class="meta" style="display:flex;gap:6px;align-items:center">${esc(o.n)} ${o.link ? `<button type="button" class="small" data-sh="${i}">보내기</button>` : `<span class="warn">${esc(o.err)}</span>`}</div>`).join('');
       $('#il').querySelectorAll('[data-sh]').forEach((b) => b.addEventListener('click', () => { const o = out[+b.dataset.sh]; share(o.link, o.n); b.textContent = '보냄'; }));
       return;

@@ -520,4 +520,43 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
     expect(autoTags('소방 배관 용접 중 감지기 오작동 아니고 진짜 연기 났음')).toContain('안전');
   });
 
+
+  it('13회차: 두 휴대폰 동시 이어 쓰기 줄 안 사라짐·한 장만, 취소한 초대의 옮기기 코드 막힘, 링크 가입 이름 민감 검사, 대표 한 장 새 사고 먼저, 새 민감 변형', async () => {
+    const { owner, s1 } = await setup();
+    const r = await owner.call('POST', '/api/invites', { name: '박기사', role: 'member', siteIds: [s1] });
+    const tk = new URL(r.data.link).searchParams.get('invite')!;
+    const w = new Client('w');
+    expect((await w.call('POST', '/api/auth/link', { invite: tk })).status).toBe(200);
+    const lines = Array.from({ length: 8 }, (_, i) => `케이블 포설 ${i + 1}구간 완료`);
+    lines[3] = '보조공 팔 골절 병원 이송';
+    const rs = await Promise.all(lines.map((t) => w.call('POST', '/api/dailies', { siteId: s1, raw: t })));
+    expect(rs.every((x) => x.status === 200)).toBe(true);
+    const ids = new Set(rs.map((x) => x.data.id));
+    expect(ids.size).toBe(1);
+    const d = (await w.call('GET', '/api/dailies/' + [...ids][0])).data;
+    const raw = JSON.stringify(d);
+    for (const t of lines) expect(raw, t).toContain(t);
+    expect(raw).toContain('안전');
+    // 대표 한 장: 새 사고가 보임
+    const ov = (await owner.call('GET', '/api/overview')).data.orgs[0];
+    expect(ov.signals.some((s: any) => s.id === [...ids][0])).toBe(true);
+    expect(ov.safetyTotal).toBeGreaterThan(0);
+    // 옮기기 코드 받아 둔 뒤 초대 취소 → 코드로 못 들어옴, 구성원에서도 빠짐
+    const ho = await w.call('POST', '/api/auth/handoff');
+    const k = (await owner.call('GET', '/api/members')).data.invites.find((i: any) => i.name === '박기사').k;
+    expect((await owner.call('POST', `/api/invites/${k}/cancel`)).status).toBe(200);
+    if (ho.status === 200 && ho.data.code) expect((await new Client('z').call('POST', '/api/auth/handoff/redeem', { code: ho.data.code })).status).toBe(400);
+    expect((await owner.call('GET', '/api/members')).data.members.find((m: any) => m.name === '박기사').status).toBe('removed');
+    // 링크 가입 이름 민감 검사
+    const r2 = await owner.call('POST', '/api/invites', { email: 'q@co.kr', role: 'member', siteIds: [s1] });
+    const t2 = new URL(r2.data.link).searchParams.get('invite')!;
+    expect((await new Client('q').call('POST', '/api/auth/link', { invite: t2, name: '김가상 880214-1098765' })).status).toBe(422);
+    for (const t of ['주민번호 앞 870312 뒤 1 하고 234567', '택배 보관함 3321', '경비실 옆 문 0429*', 'Master code 5512', '여권 G 9876 5432', '관리사무소 PC 암호 em7712!', '토뱅 1908-1234-5678 로', '전과 2범', '생일 0214 뒷번호 2345678', '키박스 다이얼 3-9-1-5'])
+      expect(findSensitive(t).length, t).toBeGreaterThan(0);
+    for (const t of ['노조 집회로 작업 지연', '옆 문 1200 x 2100 규격', '암호화 AES256 설정', '리모컨 배터리 교체 2025년식', '자물쇠 4개 구매']) expect(findSensitive(t), t).toEqual([]);
+    expect(autoTags('교육 끝나고 나오다 비계에서 추락 사망')).toContain('안전');
+    expect(autoTags('양식 출력하다 감전')).toContain('안전');
+    expect(autoTags('감전 예방 교육 실시')).not.toContain('안전');
+  });
+
 });

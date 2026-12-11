@@ -163,7 +163,7 @@ export async function flushOutbox() {
         if (it.kind === 'photo') { const f = new FormData(); for (const [k, v] of Object.entries(it.fields)) f.set(k, v); f.set('file', it.blob, 'photo.jpg'); await api('POST', '/api/photos', f); }
         else await api('POST', it.kind === 'visit' ? '/api/visits' : '/api/dailies', it.payload);
         await outbox.del(it.id); sent++;
-      } catch (e) { if (e.status === 0) break; await outbox.del(it.id); toast(`보관한 1건을 보내지 못했습니다: ${e.message}`); }
+      } catch (e) { if (e.status === 0 || e.status === 401 || e.status === 429 || e.status >= 500) break; /* 로그인 끊김·서버 오류는 지우지 않고 다음에 다시 */ await outbox.del(it.id); toast(`보관한 1건을 보내지 못했습니다: ${e.message}`); }
     }
   } finally { flushing = false; }
   if (sent) toast(`보관해 둔 ${sent}건을 보냈습니다.`);

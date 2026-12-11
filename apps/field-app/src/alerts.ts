@@ -30,7 +30,8 @@ export async function notify(env: Env, orgId: string, roles: Role[], msg: PushMe
       const n = await env.DB.prepare(`SELECT COUNT(*) AS n FROM alerts_sent WHERE user_id=? AND day=? AND kind NOT IN ('safety','summary','test','decision')`).bind(u.user_id, day).first<any>();
       if (n.n >= DAILY_CAP) continue;
     }
-    const subs = (await env.DB.prepare('SELECT endpoint_hash, endpoint, p256dh, auth FROM push_subs WHERE user_id=?').bind(u.user_id).all<any>()).results;
+    // 회사에 묶인 구독은 그 회사 알림만, 로그인 끊긴 회사(skip_orgs)는 빼고
+    const subs = (await env.DB.prepare(`SELECT endpoint_hash, endpoint, p256dh, auth FROM push_subs WHERE user_id=? AND (?='' OR ((org_id IS NULL OR org_id=?) AND instr(',' || skip_orgs || ',', ',' || ? || ',')=0))`).bind(u.user_id, orgId || '', orgId || '', orgId || '').all<any>()).results;
     if (!subs.length) continue;
     let ok = false;
     for (const s of subs) {
@@ -67,12 +68,16 @@ export async function summaryAlerts(env: Env) {
     const sites = (await env.DB.prepare(`SELECT id, name FROM sites WHERE org_id=? AND state='active'`).bind(o.id).all<any>()).results;
     if (!sites.length) continue;
     const got = (await env.DB.prepare(`SELECT site_id, state, tags FROM dailies WHERE org_id=? AND day=? AND hidden=0`).bind(o.id, day).all<any>()).results;
-    const wrote = new Set(got.map((g: any) => g.site_id));
+    const active = new Set(sites.map((s: any) => s.id));
+    const wrote = new Set(got.map((g: any) => g.site_id).filter((x: string) => active.has(x)));
     const missing = sites.filter((s: any) => !wrote.has(s.id)).map((s: any) => s.name);
-    const pending = got.filter((g: any) => g.state === 'pending').length;
-    const safety = got.filter((g: any) => String(g.tags).includes('안전')).length;
-    const dec = await env.DB.prepare(`SELECT COUNT(*) AS n FROM decisions WHERE org_id=? AND status='pending'`).bind(o.id).first<any>();
-    const parts = [`일보 ${got.length}/${sites.length}`];
+    // 대표 화면과 같은 기준: 확인 대기는 날짜 상관없이 전부, 결정은 대기+보류, 안전은 오늘 것+지난 날짜로 하루 안 올라온 것
+    const pending = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies WHERE org_id=? AND state='pending' AND hidden=0`).bind(o.id).first<any>()).n;
+    const since = new Date(Date.now() - 864e5).toISOString();
+    const lateSafe = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies WHERE org_id=? AND day<? AND (created_at>=? OR (updated_at>=? AND state<>'approved')) AND hidden=0 AND tags LIKE '%안전%'`).bind(o.id, day, since, since).first<any>()).n;
+    const safety = got.filter((g: any) => String(g.tags).includes('안전')).length + lateSafe;
+    const dec = await env.DB.prepare(`SELECT COUNT(*) AS n FROM decisions WHERE org_id=? AND status IN ('pending','hold')`).bind(o.id).first<any>();
+    const parts = [`일보 들어온 현장 ${wrote.size}/${sites.length}`];
     if (pending) parts.push(`확인 대기 ${pending}`);
     if (safety) parts.push(`안전 ${safety}`);
     if (dec.n) parts.push(`결정 대기 ${dec.n}`);
