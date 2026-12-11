@@ -16,6 +16,7 @@
 - `templates/` — Go/Stop 카드, 신호 대장, 프로젝트 정의서 양식
 - `scripts/check_agents.py` — 지시서 점검(머리말·필수 칸·도구 상한·금지어), `scripts/check_text.py` — 출력물 금지어 검사, `scripts/install_planning_agents.sh` — 점검 후 에이전트 폴더로 복사
 - `rules/에이전트_운영규범.md` — 모든 에이전트 공통 근본 원칙(헌법처럼 고정, 아주 중대한 오류일 때만 13장 절차로 개정)
+- `rules/그물망표.md` — 반드시 걸릴 것 × 입구 표와 상시 가동 6개(`scripts/make_net_table.py`로 생성)
 - `rules/운영세칙.md` — 규범 아래 하위 규정: 숫자·모델 배정·수준·투표·오류 대장·교육 시험·진보 운영 등 바뀌는 절차. 새 제도는 규범이 아니라 여기나 별도 하위 규정으로
 - `rules/법규기준집.json`·`.md` — 17개 법령 현행 시행일·자주 쓰는 조문 색인(국가법령정보센터 원문 기준, `scripts/make_law_index.py`로 생성)
 - `rules/` — 그 밖의 권한·전결·위임·메일 분류 규칙
