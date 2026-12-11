@@ -116,7 +116,7 @@ export async function viewAS(site) {
       return;
     }
     const payload = { siteId: site.id, place: place.value.trim(), body: body.value.trim(), result: st.result, revisitDay: st.result === 'revisit' ? $('#rev').value : '',
-      parts: $('#parts').value.trim(), signer: $('#signer').value.trim(), noSignReason: st.signed ? '' : st.noSign, sign: st.signed ? cv.toDataURL('image/png') : '', arrivedAt: st.arrived, clientId: uid(), day: fixDay(), tags: st.safe ? ['안전'] : [] }; // 날짜는 누른 순간 기준(자정 넘어 전송돼도 그날로)
+      parts: $('#parts').value.trim(), signer: $('#signer').value.trim(), noSignReason: st.signed ? '' : st.noSign, sign: st.signed ? cv.toDataURL('image/png') : '', arrivedAt: st.arrived, clientId: uid(), day: fixDay(), tags: (st.safe || autoTags(body.value).includes('안전')) ? ['안전'] : [] }; // 날짜는 누른 순간 기준(자정 넘어 전송돼도 그날로)
     const btn = $('#send'); btn.disabled = true; $('#msg').textContent = '저장하는 중…';
     try {
       const r = await sendOrKeep('visit', payload);

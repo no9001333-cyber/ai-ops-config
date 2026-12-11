@@ -999,7 +999,9 @@ app.post('/api/visits', async (c) => {
   const arrivedAt = typeof b.arrivedAt === 'string' && /^\d{2}:\d{2}$/.test(b.arrivedAt) ? b.arrivedAt : kstTime();
   const line = [`${place}`, `결과 ${RESULT_KO[result]}${result === 'revisit' ? ` ${revisitDay}` : ''}`, text, parts && `부품 ${parts}`,
     sign ? `확인 ${signer || '고객'}(서명)` : `서명 없음(${noSign})`].filter(Boolean).join(' / ');
-  const r = await saveDaily(c, siteId, day, line, b.tags);
+  // 안전 판별은 기사가 쓴 본문·장소만 본다('서명 없음' 같은 양식 말이 부정으로 읽히지 않게)
+  const safeVisit = autoTags(`${place} ${text}`).includes('안전') || (Array.isArray(b.tags) && b.tags.includes('안전'));
+  const r = await saveDaily(c, siteId, day, line, safeVisit ? [...new Set([...(Array.isArray(b.tags) ? b.tags : []), '안전'])] : b.tags);
   if (r.site.kind_id) {
     const k = await c.env.DB.prepare('SELECT mode FROM kinds WHERE id=?').bind(r.site.kind_id).first<any>();
     if (k?.mode !== 'as') { /* 시공 현장에서도 방문 기록은 허용(하자 처리 등) */ }
@@ -1009,7 +1011,7 @@ app.post('/api/visits', async (c) => {
     .bind(id, m.orgId, r.id, place, arrivedAt, kstTime(), text, result, revisitDay, parts, signer, sign ? '' : noSign, c.get('me').id, nowIso()).run();
   if (signBytes) await addPhoto(c, m.orgId, r.id, 'image/png', signBytes, 'sign', `${place} 확인`, id);
   await rememberClient(c, m.orgId, b.clientId, id);
-  if (autoTags(line).includes('안전') || (Array.isArray(b.tags) && b.tags.includes('안전'))) await later(c, notify(c.env, m.orgId, ['owner', 'admin'], { title: `[안전] ${r.site.name}`, body: line.slice(0, 120), url: `/#d-${r.id}`, tag: 'safety-' + r.id, urgent: true }, 'safety', `safety:${id}`));
+  if (safeVisit) await later(c, notify(c.env, m.orgId, ['owner', 'admin'], { title: `[안전] ${r.site.name}`, body: line.slice(0, 120), url: `/#d-${r.id}`, tag: 'safety-' + r.id, urgent: true }, 'safety', `safety:${id}`));
   else await later(c, aiSafety(c, m.orgId, r.id, r.site.name, line));
   return c.json({ ok: true, id, dailyId: r.id, tags: r.tags });
 });
