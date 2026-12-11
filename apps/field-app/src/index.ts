@@ -1,10 +1,11 @@
 import { Hono } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import {
-  type Env, type Vars, type Role, type C, ROLE_RANK, HttpError, bad, str, isDay, nowIso, kstDay,
+  type Env, type Vars, type Role, type C, ROLE_RANK, HttpError, bad, str, isDay, nowIso, kstDay, kstTime, addDays,
   newId, randomToken, sha256, parseJson, audit,
 } from './util';
-import { findSensitive } from './sensitive';
+import { findSensitive, autoTags } from './sensitive';
+import { notify, scheduled } from './alerts';
 import { DEFAULT_KINDS } from './templates';
 import { tidyDaily } from './ai';
 import { sendMail } from './mail';
@@ -26,6 +27,8 @@ app.use('/api/*', async (c, next) => {
   c.header('X-Content-Type-Options', 'nosniff');
   c.header('X-Frame-Options', 'DENY');
   c.header('Cache-Control', 'no-store');
+  c.header('Referrer-Policy', 'no-referrer');
+  c.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
 });
 
 // 쓰기 요청은 같은 출처에서만(CSRF 방지)
@@ -133,6 +136,9 @@ app.post('/api/auth/setup', async (c) => {
   const want = c.env.SETUP_TOKEN;
   if (!want || want.length < 24) throw new HttpError(404, '사용할 수 없습니다.');
   if ((await sha256(str(b.token, 200, '설치 키'))) !== (await sha256(want))) throw new HttpError(403, '설치 키가 맞지 않습니다.');
+  // 소유자가 이미 있으면 설치 키로는 들어올 수 없다(복구는 다른 소유자·관리자의 로그인 링크, 또는 설치 키를 새로 바꾼 뒤).
+  const owners = await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM members WHERE role='owner' AND status='active'`).first<any>();
+  if (owners.n > 0) throw new HttpError(403, '이미 설치가 끝났습니다. 관리자에게 로그인 링크를 받아 주세요.');
   const email = str(b.email, 200, '이메일').toLowerCase();
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw bad('이메일 형식을 확인해 주세요.');
   return loginAs(c, email, b.name);
@@ -162,6 +168,11 @@ function mem(c: C, min: Role = 'viewer') {
   if (!m) throw new HttpError(403, '회사에 소속되어 있지 않습니다.');
   if (ROLE_RANK[m.role] < ROLE_RANK[min]) throw new HttpError(403, '권한이 없습니다.');
   return m;
+}
+
+/** 응답을 늦추지 않고 뒤에서 처리(알림 등). 시험 환경에선 바로 기다린다. */
+async function later(c: C, p: Promise<unknown>) {
+  try { c.executionCtx.waitUntil(p.catch(() => {})); } catch { await p.catch(() => {}); }
 }
 
 app.get('/api/health', (c) => c.json({ ok: true }));
@@ -203,8 +214,8 @@ app.post('/api/orgs', async (c) => {
   await c.env.DB.batch([
     c.env.DB.prepare('INSERT INTO orgs (id,name,created_at) VALUES (?,?,?)').bind(orgId, name, t),
     c.env.DB.prepare(`INSERT INTO members (org_id,user_id,role,status,title,created_at) VALUES (?,?,'owner','active',?,?)`).bind(orgId, me.id, str(b.title, 30, '직함', false), t),
-    ...DEFAULT_KINDS.map((k) => c.env.DB.prepare('INSERT INTO kinds (id,org_id,name,items,checks,guide,created_at) VALUES (?,?,?,?,?,?,?)')
-      .bind(newId('k_'), orgId, k.name, JSON.stringify(k.items), JSON.stringify(k.checks), k.guide, t)),
+    ...DEFAULT_KINDS.map((k) => c.env.DB.prepare('INSERT INTO kinds (id,org_id,name,items,checks,guide,mode,created_at) VALUES (?,?,?,?,?,?,?,?)')
+      .bind(newId('k_'), orgId, k.name, JSON.stringify(k.items), JSON.stringify(k.checks), k.guide, k.mode || 'daily', t)),
     c.env.DB.prepare('UPDATE sessions SET org_id=? WHERE id_hash=?').bind(orgId, c.get('sid')),
   ]);
   await audit(c.env, orgId, me.id, 'org.create', orgId, name);
@@ -220,32 +231,37 @@ async function siteAccess(c: C, siteId: string) {
   const admin = ROLE_RANK[m.role] >= ROLE_RANK.admin;
   const sm = await c.env.DB.prepare('SELECT can_approve FROM site_members WHERE site_id=? AND user_id=?').bind(siteId, c.get('me').id).first<any>();
   const assigned = !!sm;
-  const anyAssigned = assigned || !!(await c.env.DB.prepare('SELECT 1 FROM site_members WHERE site_id=? LIMIT 1').bind(siteId).first());
-  const canSee = admin || m.role === 'viewer' || assigned || !anyAssigned;
-  const canWrite = site.state !== 'closed' && (admin || (m.role === 'member' && (assigned || !anyAssigned)));
+  // 직원은 배정된 현장만(배정이 없으면 아무도 못 봄 — 처음부터 닫힘)
+  const canSee = admin || m.role === 'viewer' || assigned;
+  const canWrite = site.state !== 'closed' && (admin || (m.role === 'member' && assigned));
   const canApprove = admin || !!sm?.can_approve;
   return { site, canSee, canWrite, canApprove };
 }
 
-// ───────── 상황판 ─────────
+// ───────── 상황판(내가 볼 수 있는 현장만) ─────────
 app.get('/api/board', async (c) => {
   const m = mem(c);
   const me = c.get('me');
   const today = kstDay();
   const admin = ROLE_RANK[m.role] >= ROLE_RANK.admin;
-  const deadlines = (await c.env.DB.prepare(`SELECT * FROM deadlines WHERE org_id=? AND status='open' ORDER BY due LIMIT 20`).bind(m.orgId).all<any>()).results;
+  const seeAll = admin || m.role === 'viewer';
+  const siteFilter = seeAll ? '' : 'AND s.id IN (SELECT site_id FROM site_members WHERE user_id=?)';
+  const sargs = seeAll ? [] : [me.id];
+  const deadlines = (await c.env.DB.prepare(`SELECT * FROM deadlines WHERE org_id=? AND status='open' AND due<=? ORDER BY due LIMIT 20`).bind(m.orgId, addDays(today, 7)).all<any>()).results;
   const decisions = admin ? (await c.env.DB.prepare(`SELECT id,title,biz,due,created_at FROM decisions WHERE org_id=? AND status='pending' ORDER BY CASE WHEN due='' THEN 1 ELSE 0 END, due, created_at LIMIT 20`).bind(m.orgId).all<any>()).results : [];
-  const sites = (await c.env.DB.prepare(`SELECT s.id, s.name, s.state,
-      (SELECT COUNT(*) FROM dailies d WHERE d.site_id=s.id AND d.day=?) AS today_count,
-      (SELECT COUNT(*) FROM dailies d WHERE d.site_id=s.id AND d.state='pending') AS pending_count,
-      (SELECT MAX(day) FROM dailies d WHERE d.site_id=s.id) AS last_day
-    FROM sites s WHERE s.org_id=? AND s.state='active' ORDER BY s.name`).bind(today, m.orgId).all<any>()).results;
-  const toReview = (await c.env.DB.prepare(`SELECT d.id, d.day, s.name AS site, u.name AS author FROM dailies d JOIN sites s ON s.id=d.site_id JOIN users u ON u.id=d.author_id
-      WHERE d.org_id=? AND d.state='pending' AND (? OR d.site_id IN (SELECT site_id FROM site_members WHERE user_id=? AND can_approve=1))
-      ORDER BY d.day DESC LIMIT 20`).bind(m.orgId, admin ? 1 : 0, me.id).all<any>()).results;
-  const returned = (await c.env.DB.prepare(`SELECT d.id, d.day, s.name AS site, d.review_note FROM dailies d JOIN sites s ON s.id=d.site_id WHERE d.org_id=? AND d.author_id=? AND d.state='returned' ORDER BY d.day DESC LIMIT 10`)
+  const sites = (await c.env.DB.prepare(`SELECT s.id, s.name, s.state, k.mode,
+      (SELECT COUNT(*) FROM dailies d WHERE d.site_id=s.id AND d.day=? AND d.hidden=0) AS today_count,
+      (SELECT GROUP_CONCAT(d.tags, ',') FROM dailies d WHERE d.site_id=s.id AND d.day=? AND d.hidden=0) AS today_tags,
+      (SELECT COUNT(*) FROM dailies d WHERE d.site_id=s.id AND d.state='pending' AND d.hidden=0) AS pending_count,
+      (SELECT MAX(day) FROM dailies d WHERE d.site_id=s.id AND d.hidden=0 AND d.day<=?) AS last_day
+    FROM sites s JOIN kinds k ON k.id=s.kind_id WHERE s.org_id=? AND s.state!='closed' ${siteFilter} ORDER BY s.state, s.name`).bind(today, today, today, m.orgId, ...sargs).all<any>()).results
+    .map((x) => ({ ...x, tags: [...new Set(String(x.today_tags || '').split(',').filter(Boolean))] }));
+  const pending = (await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies d WHERE d.org_id=? AND d.state='pending' AND d.hidden=0 AND d.author_id!=?
+      AND (? OR d.site_id IN (SELECT site_id FROM site_members WHERE user_id=? AND can_approve=1))`).bind(m.orgId, me.id, admin ? 1 : 0, me.id).first<any>()).n;
+  const returned = (await c.env.DB.prepare(`SELECT d.id, d.day, s.name AS site, d.review_note FROM dailies d JOIN sites s ON s.id=d.site_id WHERE d.org_id=? AND d.author_id=? AND d.state='returned' AND d.hidden=0 ORDER BY d.day DESC LIMIT 10`)
     .bind(m.orgId, me.id).all<any>()).results;
-  return c.json({ today, deadlines, decisions, sites, toReview, returned });
+  const mineToday = (await c.env.DB.prepare(`SELECT d.id, d.site_id AS siteId, d.state, d.raw, d.tags FROM dailies d WHERE d.org_id=? AND d.author_id=? AND d.day=? AND d.hidden=0`).bind(m.orgId, me.id, today).all<any>()).results;
+  return c.json({ today, deadlines, decisions, sites, pending, returned, mineToday });
 });
 
 // ───────── 현장·양식 ─────────
@@ -261,15 +277,15 @@ function kindFields(b: Record<string, any>) {
   if (items.length < 1 || items.length > 15) throw bad('정리 항목은 1~15개로 정해 주세요.');
   if (new Set(items).size !== items.length) throw bad('정리 항목 이름이 겹칩니다.');
   if (checks.length > 10) throw bad('꼭 확인할 것은 10개까지입니다.');
-  return { name: str(b.name, 40, '양식 이름'), items, checks, guide: str(b.guide, 300, '정리 기준', false) };
+  return { name: str(b.name, 40, '양식 이름'), items, checks, guide: str(b.guide, 300, '정리 기준', false), mode: b.mode === 'as' ? 'as' : 'daily' };
 }
 
 app.post('/api/kinds', async (c) => {
   const m = mem(c, 'admin');
   const k = kindFields(await body(c));
   const id = newId('k_');
-  await c.env.DB.prepare('INSERT INTO kinds (id,org_id,name,items,checks,guide,created_at) VALUES (?,?,?,?,?,?,?)')
-    .bind(id, m.orgId, k.name, JSON.stringify(k.items), JSON.stringify(k.checks), k.guide, nowIso()).run();
+  await c.env.DB.prepare('INSERT INTO kinds (id,org_id,name,items,checks,guide,mode,created_at) VALUES (?,?,?,?,?,?,?,?)')
+    .bind(id, m.orgId, k.name, JSON.stringify(k.items), JSON.stringify(k.checks), k.guide, k.mode, nowIso()).run();
   await audit(c.env, m.orgId, c.get('me').id, 'kind.create', id, k.name);
   return c.json({ ok: true, id });
 });
@@ -277,8 +293,8 @@ app.post('/api/kinds', async (c) => {
 app.patch('/api/kinds/:id', async (c) => {
   const m = mem(c, 'admin');
   const k = kindFields(await body(c));
-  const r = await c.env.DB.prepare('UPDATE kinds SET name=?, items=?, checks=?, guide=? WHERE id=? AND org_id=?')
-    .bind(k.name, JSON.stringify(k.items), JSON.stringify(k.checks), k.guide, c.req.param('id'), m.orgId).run();
+  const r = await c.env.DB.prepare('UPDATE kinds SET name=?, items=?, checks=?, guide=?, mode=? WHERE id=? AND org_id=?')
+    .bind(k.name, JSON.stringify(k.items), JSON.stringify(k.checks), k.guide, k.mode, c.req.param('id'), m.orgId).run();
   if (!r.meta.changes) throw new HttpError(404, '양식을 찾을 수 없습니다.');
   await audit(c.env, m.orgId, c.get('me').id, 'kind.update', c.req.param('id'), k.name);
   return c.json({ ok: true });
@@ -288,19 +304,18 @@ app.get('/api/sites', async (c) => {
   const m = mem(c);
   const me = c.get('me');
   const admin = ROLE_RANK[m.role] >= ROLE_RANK.admin;
-  const rows = (await c.env.DB.prepare(`SELECT s.*, k.name AS kind_name, k.items, k.checks,
+  const rows = (await c.env.DB.prepare(`SELECT s.*, k.name AS kind_name, k.items, k.checks, k.mode AS kind_mode, k.guide,
       (SELECT COUNT(*) FROM site_members x WHERE x.site_id=s.id) AS assigned_count,
       (SELECT can_approve FROM site_members x WHERE x.site_id=s.id AND x.user_id=?) AS my_approve,
       (SELECT COUNT(*) FROM site_members x WHERE x.site_id=s.id AND x.user_id=?) AS mine
     FROM sites s JOIN kinds k ON k.id=s.kind_id WHERE s.org_id=? ORDER BY CASE s.state WHEN 'active' THEN 0 WHEN 'planned' THEN 1 ELSE 2 END, s.name`)
     .bind(me.id, me.id, m.orgId).all<any>()).results;
   const out = rows.map((s) => {
-    const open = s.assigned_count === 0;
-    const canSee = admin || m.role === 'viewer' || s.mine > 0 || open;
+    const canSee = admin || m.role === 'viewer' || s.mine > 0;
     return {
       id: s.id, name: s.name, biz: s.biz, state: s.state, kindId: s.kind_id, kindName: s.kind_name,
       items: parseJson(s.items, []), checks: parseJson(s.checks, []),
-      canSee, canWrite: s.state !== 'closed' && (admin || (m.role === 'member' && (s.mine > 0 || open))),
+      canSee, canWrite: s.state !== 'closed' && (admin || (m.role === 'member' && s.mine > 0)), mode: s.kind_mode || 'daily', guide: s.guide || '',
       canApprove: admin || !!s.my_approve,
     };
   }).filter((s) => s.canSee);
@@ -365,7 +380,8 @@ app.put('/api/sites/:id/members', async (c) => {
 // ───────── 일보 ─────────
 function dailyOut(d: any) {
   return { id: d.id, siteId: d.site_id, site: d.site_name, day: d.day, raw: d.raw, summary: parseJson(d.summary, {}), missing: d.missing ? d.missing.split('|') : [],
-    author: d.author_name, authorId: d.author_id, state: d.state, reviewer: d.reviewer_name || '', reviewNote: d.review_note, reviewedAt: d.reviewed_at, createdAt: d.created_at, updatedAt: d.updated_at };
+    author: d.author_name, authorId: d.author_id, state: d.state, reviewer: d.reviewer_name || '', reviewNote: d.review_note, reviewedAt: d.reviewed_at, createdAt: d.created_at, updatedAt: d.updated_at,
+    tags: String(d.tags || '').split(',').filter(Boolean), hidden: !!d.hidden };
 }
 const DAILY_SELECT = `SELECT d.*, s.name AS site_name, a.name AS author_name, r.name AS reviewer_name FROM dailies d
   JOIN sites s ON s.id=d.site_id JOIN users a ON a.id=d.author_id LEFT JOIN users r ON r.id=d.reviewer_id`;
@@ -382,8 +398,9 @@ app.get('/api/dailies', async (c) => {
   if (q.from && isDay(q.from)) { where.push('d.day>=?'); args.push(q.from); }
   if (q.to && isDay(q.to)) { where.push('d.day<=?'); args.push(q.to); }
   if (q.mine === '1') { where.push('d.author_id=?'); args.push(me.id); }
-  if (!admin) { // 직원: 배정 현장 + 배정이 없는 현장 + 본인 일보
-    where.push(`(d.author_id=? OR d.site_id IN (SELECT site_id FROM site_members WHERE user_id=?) OR NOT EXISTS (SELECT 1 FROM site_members x WHERE x.site_id=d.site_id))`);
+  if (q.hidden !== '1') where.push('d.hidden=0');
+  if (!admin) { // 직원: 배정 현장 + 본인 일보
+    where.push(`(d.author_id=? OR d.site_id IN (SELECT site_id FROM site_members WHERE user_id=?))`);
     args.push(me.id, me.id);
   }
   const limit = Math.min(Math.max(parseInt(q.limit || '50', 10) || 50, 1), 200);
@@ -392,7 +409,7 @@ app.get('/api/dailies', async (c) => {
 });
 
 function dailyFields(b: Record<string, any>, items: string[]) {
-  const raw = str(b.raw, 4000, '일보 내용');
+  const raw = str(b.raw, 12000, '일보 내용');
   const summary: Record<string, string> = {};
   const src = b.summary && typeof b.summary === 'object' ? b.summary : {};
   for (const it of items) if (typeof src[it] === 'string' && src[it].trim()) summary[it] = src[it].trim().slice(0, 1000);
@@ -428,25 +445,75 @@ app.post('/api/dailies/tidy', async (c) => {
   return c.json(result);
 });
 
-app.post('/api/dailies', async (c) => {
+/** 일보 날짜: 오늘부터 30일 전까지만(미래 금지) */
+function checkDay(day: string) {
+  if (!isDay(day)) throw bad('날짜를 확인해 주세요.');
+  const today = kstDay();
+  if (day > today) throw bad('앞날짜로는 쓸 수 없습니다.');
+  if (day < addDays(today, -30)) throw bad('30일보다 지난 날짜는 관리자에게 요청해 주세요.');
+}
+function tagList(explicit: unknown, ...texts: string[]) {
+  const t = new Set(autoTags(texts.join('\n')));
+  if (Array.isArray(explicit)) for (const x of explicit) if (x === '안전' || x === '요청') t.add(x);
+  return [...t];
+}
+async function seenClient(c: C, orgId: string, clientId: unknown): Promise<string | null> {
+  if (typeof clientId !== 'string' || !/^[\w-]{8,64}$/.test(clientId)) return null;
+  const r = await c.env.DB.prepare('SELECT target FROM client_ids WHERE org_id=? AND client_id=?').bind(orgId, clientId).first<any>();
+  return r ? r.target : null;
+}
+async function rememberClient(c: C, orgId: string, clientId: unknown, target: string) {
+  if (typeof clientId !== 'string' || !/^[\w-]{8,64}$/.test(clientId)) return;
+  await c.env.DB.prepare('INSERT OR IGNORE INTO client_ids (org_id,client_id,target) VALUES (?,?,?)').bind(orgId, clientId, target).run();
+}
+/** 오늘(그날) 내 일보를 찾거나 만든다. 한 사람·한 현장·하루 = 일보 1건, 더 말하면 덧붙인다. */
+async function dayDaily(c: C, orgId: string, siteId: string, day: string, authorId: string) {
+  return c.env.DB.prepare(`SELECT * FROM dailies WHERE org_id=? AND site_id=? AND day=? AND author_id=? AND hidden=0 AND state!='approved' ORDER BY created_at DESC LIMIT 1`)
+    .bind(orgId, siteId, day, authorId).first<any>();
+}
+async function saveDaily(c: C, siteId: string, day: string, text: string, tagsIn: unknown, summary: Record<string, string> = {}, missing: string[] = []) {
   const m = mem(c, 'member');
   const me = c.get('me');
-  const b = await body(c);
-  const acc = await siteAccess(c, String(b.siteId || ''));
+  const acc = await siteAccess(c, siteId);
   if (!acc.canWrite) throw new HttpError(403, '이 현장에 일보를 쓸 권한이 없습니다.');
-  const day = String(b.day || '');
-  if (!isDay(day)) throw bad('날짜를 확인해 주세요.');
-  const kind = await c.env.DB.prepare('SELECT items FROM kinds WHERE id=?').bind(acc.site.kind_id).first<any>();
-  const f = dailyFields(b, parseJson<string[]>(kind?.items, []));
-  // 같은 기기에서 재전송(오프라인 대기분)이면 한 번만 저장
-  const clientId = typeof b.clientId === 'string' && /^[\w-]{8,64}$/.test(b.clientId) ? b.clientId : null;
-  const id = clientId ? 'd_' + (await sha256(m.orgId + clientId)).slice(0, 20) : newId('d_');
-  if (clientId && (await c.env.DB.prepare('SELECT 1 FROM dailies WHERE id=?').bind(id).first())) return c.json({ ok: true, id, duplicate: true });
+  checkDay(day);
+  const hit = findSensitive(text, ...Object.values(summary));
+  if (hit.length) throw new HttpError(422, `넣을 수 없는 정보가 있어 저장하지 않았습니다: ${hit.join(', ')}`, { sensitive: hit });
   const t = nowIso();
-  await c.env.DB.prepare(`INSERT INTO dailies (id,org_id,site_id,day,raw,summary,missing,author_id,state,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?, 'pending', ?, ?)`)
-    .bind(id, m.orgId, acc.site.id, day, f.raw, JSON.stringify(f.summary), f.missing.join('|'), me.id, t, t).run();
+  const cur = await dayDaily(c, m.orgId, siteId, day, me.id);
+  if (cur) {
+    const raw = (cur.raw ? cur.raw + '\n' : '') + (day === kstDay() ? `[${kstTime()}] ` : '') + text;
+    if (raw.length > 12000) throw bad('오늘 일보가 너무 깁니다. 관리자에게 문의해 주세요.');
+    const tags = tagList([...String(cur.tags || '').split(',').filter(Boolean), ...(Array.isArray(tagsIn) ? tagsIn : [])], raw);
+    await c.env.DB.prepare(`UPDATE dailies SET raw=?, tags=?, state='pending', updated_at=? WHERE id=?`).bind(raw, tags.join(','), t, cur.id).run();
+    await audit(c.env, m.orgId, me.id, 'daily.append', cur.id, `${acc.site.name} ${day}`);
+    return { id: cur.id, appended: true, tags, site: acc.site };
+  }
+  const id = newId('d_');
+  const tags = tagList(tagsIn, text);
+  const raw = (day === kstDay() ? `[${kstTime()}] ` : '') + text;
+  await c.env.DB.prepare(`INSERT INTO dailies (id,org_id,site_id,day,raw,summary,missing,author_id,state,tags,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?, 'pending', ?, ?, ?)`)
+    .bind(id, m.orgId, acc.site.id, day, raw, JSON.stringify(summary), missing.join('|'), me.id, tags.join(','), t, t).run();
   await audit(c.env, m.orgId, me.id, 'daily.create', id, `${acc.site.name} ${day}`);
-  return c.json({ ok: true, id });
+  return { id, appended: false, tags, site: acc.site };
+}
+
+app.post('/api/dailies', async (c) => {
+  const m = mem(c, 'member');
+  const b = await body(c);
+  const prev = await seenClient(c, m.orgId, b.clientId);
+  if (prev) return c.json({ ok: true, id: prev, duplicate: true });
+  const text = str(b.raw, 4000, '일보 내용');
+  const day = typeof b.day === 'string' && b.day ? b.day : kstDay();
+  const kind = await c.env.DB.prepare('SELECT k.items FROM sites s JOIN kinds k ON k.id=s.kind_id WHERE s.id=? AND s.org_id=?').bind(String(b.siteId || ''), m.orgId).first<any>();
+  const items = parseJson<string[]>(kind?.items, []);
+  const summary: Record<string, string> = {};
+  if (b.summary && typeof b.summary === 'object') for (const it of items) if (typeof b.summary[it] === 'string' && b.summary[it].trim()) summary[it] = b.summary[it].trim().slice(0, 1000);
+  const missing = (Array.isArray(b.missing) ? b.missing : []).filter((x: unknown) => typeof x === 'string').slice(0, 10) as string[];
+  const r = await saveDaily(c, String(b.siteId || ''), day, text, b.tags, summary, missing);
+  await rememberClient(c, m.orgId, b.clientId, r.id);
+  if (r.tags.includes('안전')) await later(c, notify(c.env, m.orgId, ['owner', 'admin'], { title: `[안전] ${r.site.name}`, body: text.slice(0, 120), url: `/#d-${r.id}`, tag: 'safety-' + r.id, urgent: true }, 'safety', `safety:${r.id}:${text.length}`));
+  return c.json({ ok: true, id: r.id, appended: r.appended, tags: r.tags });
 });
 
 app.get('/api/dailies/:id', async (c) => {
@@ -468,8 +535,9 @@ app.patch('/api/dailies/:id', async (c) => {
   const site = await c.env.DB.prepare('SELECT kind_id FROM sites WHERE id=?').bind(d.site_id).first<any>();
   const kind = await c.env.DB.prepare('SELECT items FROM kinds WHERE id=?').bind(site.kind_id).first<any>();
   const f = dailyFields(await body(c), parseJson<string[]>(kind?.items, []));
-  await c.env.DB.prepare(`UPDATE dailies SET raw=?, summary=?, missing=?, state='pending', updated_at=? WHERE id=?`)
-    .bind(f.raw, JSON.stringify(f.summary), f.missing.join('|'), nowIso(), d.id).run();
+  const tags = tagList(String(d.tags || '').split(',').filter(Boolean), f.raw);
+  await c.env.DB.prepare(`UPDATE dailies SET raw=?, summary=?, missing=?, tags=?, state='pending', updated_at=? WHERE id=?`)
+    .bind(f.raw, JSON.stringify(f.summary), f.missing.join('|'), tags.join(','), nowIso(), d.id).run();
   await audit(c.env, m.orgId, me.id, 'daily.update', d.id);
   return c.json({ ok: true });
 });
@@ -481,6 +549,7 @@ app.post('/api/dailies/:id/review', async (c) => {
   if (!d) throw new HttpError(404, '일보를 찾을 수 없습니다.');
   const acc = await siteAccess(c, d.site_id);
   if (!acc.canApprove) throw new HttpError(403, '이 현장 일보를 승인할 권한이 없습니다.');
+  if (d.author_id === me.id && m.role !== 'owner') throw new HttpError(403, '자기 일보는 다른 사람이 승인해야 합니다.');
   const b = await body(c);
   const action = b.action;
   if (!['approve', 'return', 'reopen'].includes(action)) throw bad('처리 방법을 골라 주세요.');
@@ -490,6 +559,7 @@ app.post('/api/dailies/:id/review', async (c) => {
   await c.env.DB.prepare('UPDATE dailies SET state=?, reviewer_id=?, review_note=?, reviewed_at=?, updated_at=? WHERE id=?')
     .bind(state, me.id, note, nowIso(), nowIso(), d.id).run();
   await audit(c.env, m.orgId, me.id, `daily.${action}`, d.id, note);
+  if (action === 'return') await later(c, notify(c.env, m.orgId, [], { title: '[반려] 일보를 고쳐 주세요', body: note.slice(0, 120), url: `/#d-${d.id}`, tag: 'ret-' + d.id }, 'anomaly', `ret:${d.id}:${nowIso()}`, d.author_id));
   return c.json({ ok: true, state });
 });
 
@@ -513,11 +583,16 @@ app.post('/api/decisions', async (c) => {
   await c.env.DB.prepare('INSERT INTO decisions (id,org_id,title,biz,due,detail,created_by,created_at) VALUES (?,?,?,?,?,?,?,?)')
     .bind(id, m.orgId, title, str(b.biz, 40, '사업', false), due, detail, c.get('me').id, nowIso()).run();
   await audit(c.env, m.orgId, c.get('me').id, 'decision.create', id, title);
+  await later(c, notify(c.env, m.orgId, ['owner'], { title: `[결정 필요] ${title.slice(0, 60)}`, body: (due ? `마감 ${due} · ` : '') + (detail.slice(0, 100) || '알림에서 바로 Go/Stop 할 수 있습니다.'), url: `/#q-${id}`, tag: 'q-' + id, decisionId: id }, 'decision', `q:${id}`));
   return c.json({ ok: true, id });
 });
 
 app.post('/api/decisions/:id/decide', async (c) => {
-  const m = mem(c, 'owner');
+  // 결정은 안건이 속한 회사의 소유자만. 지금 보고 있는 회사와 달라도 된다(대표 하루 한 장·알림에서 바로 결정).
+  const dq = await c.env.DB.prepare('SELECT org_id FROM decisions WHERE id=?').bind(c.req.param('id')).first<any>();
+  const own = dq && await c.env.DB.prepare(`SELECT 1 FROM members WHERE org_id=? AND user_id=? AND role='owner' AND status='active'`).bind(dq.org_id, c.get('me').id).first();
+  if (!own) throw new HttpError(dq ? 403 : 404, dq ? '권한이 없습니다.' : '안건을 찾을 수 없습니다.');
+  const m = { orgId: dq.org_id as string };
   const b = await body(c);
   const status = b.status;
   if (!['go', 'stop', 'hold', 'pending'].includes(status)) throw bad('Go·Stop·보류 중 하나를 골라 주세요.');
@@ -586,7 +661,7 @@ app.post('/api/invites', async (c) => {
   const token = randomToken(24);
   await c.env.DB.prepare('INSERT INTO invites (token_hash,org_id,email,role,site_ids,created_by,expires_at) VALUES (?,?,?,?,?,?,?)')
     .bind(await sha256(token), m.orgId, email, role, JSON.stringify(siteIds), c.get('me').id, new Date(Date.now() + 7 * 864e5).toISOString()).run();
-  const link = `${new URL(c.req.url).origin}/?invite=${token}&email=${encodeURIComponent(email)}`;
+  const link = `${new URL(c.req.url).origin}/?invite=${token}`;
   const mailed = await sendMail(c.env, email, `[${c.env.APP_NAME || '현장일보'}] ${m.orgName} 초대`,
     `${m.orgName}에서 현장 업무 앱에 초대했습니다.\n아래 링크를 휴대폰에서 열면 바로 들어옵니다(7일 안, 한 번만).\n${link}`);
   await audit(c.env, m.orgId, c.get('me').id, 'invite.create', email, role);
@@ -658,7 +733,7 @@ const csvCell = (v: unknown) => {
 app.get('/api/export/dailies.csv', async (c) => {
   const m = mem(c, 'admin');
   const q = c.req.query();
-  const where = ['d.org_id=?'];
+  const where = ['d.org_id=?', 'd.hidden=0'];
   const args: unknown[] = [m.orgId];
   if (q.site) { where.push('d.site_id=?'); args.push(q.site); }
   if (q.from && isDay(q.from)) { where.push('d.day>=?'); args.push(q.from); }
@@ -666,11 +741,11 @@ app.get('/api/export/dailies.csv', async (c) => {
   const rows = (await c.env.DB.prepare(`${DAILY_SELECT} WHERE ${where.join(' AND ')} ORDER BY s.name, d.day LIMIT 5000`).bind(...args).all<any>()).results;
   const keys: string[] = [];
   for (const r of rows) for (const k of Object.keys(parseJson(r.summary, {}))) if (!keys.includes(k)) keys.push(k);
-  const head = ['현장', '날짜', '작성자', '상태', ...keys, '빠진 것', '원문', '승인자', '사유'];
+  const head = ['현장', '날짜', '작성자', '상태', '표시', ...keys, '빠진 것', '원문', '승인자', '사유'];
   const st: Record<string, string> = { pending: '확인 대기', approved: '승인', returned: '반려' };
   const lines = [head.map(csvCell).join(',')].concat(rows.map((r) => {
     const s = parseJson<Record<string, string>>(r.summary, {});
-    return [r.site_name, r.day, r.author_name, st[r.state], ...keys.map((k) => s[k] || ''), r.missing.replace(/\|/g, ', '), r.raw, r.reviewer_name || '', r.review_note].map(csvCell).join(',');
+    return [r.site_name, r.day, r.author_name, st[r.state], String(r.tags || '').replace(/,/g, ' '), ...keys.map((k) => s[k] || ''), r.missing.replace(/\|/g, ', '), r.raw, r.reviewer_name || '', r.review_note].map(csvCell).join(',');
   }));
   await audit(c.env, m.orgId, c.get('me').id, 'export.dailies', '', `${rows.length}건`);
   return new Response('﻿' + lines.join('\r\n'), {
@@ -684,6 +759,239 @@ app.get('/api/audit', async (c) => {
   return c.json(rows);
 });
 
+// ───────── 사진·서명 ─────────
+const PHOTO_MAX = 600 * 1024, PHOTO_PER_DAILY = 40;
+const IMG_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+const blobBytes = (v: any) => (v instanceof Uint8Array ? v : new Uint8Array(v));
+
+async function addPhoto(c: C, orgId: string, dailyId: string, mime: string, data: ArrayBuffer, kind: 'photo' | 'sign', caption = '', visitId: string | null = null) {
+  if (!IMG_TYPES.includes(mime)) throw bad('사진 형식(JPG·PNG·WEBP)만 올릴 수 있습니다.');
+  if (data.byteLength > PHOTO_MAX) throw bad('사진이 너무 큽니다(600KB까지). 앱에서 줄여 다시 올려 주세요.');
+  const n = await c.env.DB.prepare('SELECT COUNT(*) AS n FROM photos WHERE daily_id=?').bind(dailyId).first<any>();
+  if (n.n >= PHOTO_PER_DAILY) throw bad(`일보 하나에 사진은 ${PHOTO_PER_DAILY}장까지입니다.`);
+  if (caption && findSensitive(caption).length) throw new HttpError(422, '사진 설명에 넣을 수 없는 정보가 있습니다.');
+  const id = newId('p_');
+  await c.env.DB.prepare('INSERT INTO photos (id,org_id,daily_id,visit_id,kind,mime,data,bytes,caption,author_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+    .bind(id, orgId, dailyId, visitId, kind, mime, data, data.byteLength, caption.slice(0, 200), c.get('me').id, nowIso()).run();
+  return id;
+}
+
+// 사진 올리기: 오늘 일보에 붙인다(일보가 없으면 만든다). 여러 장은 한 장씩 보낸다.
+app.post('/api/photos', async (c) => {
+  const m = mem(c, 'member');
+  const form = await c.req.formData().catch(() => null);
+  if (!form) throw bad('사진을 골라 주세요.');
+  const file = form.get('file') as unknown as File | null;
+  if (!file || typeof file === 'string') throw bad('사진을 골라 주세요.');
+  const clientId = form.get('clientId');
+  const prev = await seenClient(c, m.orgId, clientId);
+  if (prev) return c.json({ ok: true, id: prev, duplicate: true });
+  const siteId = String(form.get('siteId') || '');
+  const day = String(form.get('day') || '') || kstDay();
+  const caption = str(String(form.get('caption') || ''), 200, '사진 설명', false);
+  let daily = await dayDaily(c, m.orgId, siteId, day, c.get('me').id);
+  if (!daily) {
+    const r = await saveDaily(c, siteId, day, caption || '(사진)', []);
+    daily = { id: r.id };
+  } else {
+    const acc = await siteAccess(c, siteId);
+    if (!acc.canWrite) throw new HttpError(403, '이 현장에 쓸 권한이 없습니다.');
+    if (caption) await saveDaily(c, siteId, day, '사진: ' + caption, []);
+  }
+  const id = await addPhoto(c, m.orgId, daily.id, file.type, await file.arrayBuffer(), 'photo', caption);
+  await rememberClient(c, m.orgId, clientId, id);
+  return c.json({ ok: true, id, dailyId: daily.id });
+});
+
+app.get('/api/photos/:id', async (c) => {
+  const m = mem(c);
+  const p = await c.env.DB.prepare('SELECT p.*, d.site_id, d.author_id AS daily_author FROM photos p JOIN dailies d ON d.id=p.daily_id WHERE p.id=? AND p.org_id=?').bind(c.req.param('id'), m.orgId).first<any>();
+  if (!p) throw new HttpError(404, '사진을 찾을 수 없습니다.');
+  const acc = await siteAccess(c, p.site_id);
+  if (!acc.canSee && p.daily_author !== c.get('me').id) throw new HttpError(403, '볼 권한이 없습니다.');
+  return new Response(blobBytes(p.data), { headers: { 'Content-Type': p.mime, 'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff' } });
+});
+
+app.get('/api/dailies/:id/photos', async (c) => {
+  const m = mem(c);
+  const d = await c.env.DB.prepare('SELECT site_id, author_id FROM dailies WHERE id=? AND org_id=?').bind(c.req.param('id'), m.orgId).first<any>();
+  if (!d) throw new HttpError(404, '일보를 찾을 수 없습니다.');
+  const acc = await siteAccess(c, d.site_id);
+  if (!acc.canSee && d.author_id !== c.get('me').id) throw new HttpError(403, '볼 권한이 없습니다.');
+  const rows = (await c.env.DB.prepare('SELECT id, kind, caption, visit_id AS visitId, created_at AS at FROM photos WHERE daily_id=? ORDER BY created_at').bind(c.req.param('id')).all<any>()).results;
+  const visits = (await c.env.DB.prepare('SELECT id, place, arrived_at AS arrivedAt, done_at AS doneAt, body, result, revisit_day AS revisitDay, parts, signer, no_sign_reason AS noSignReason FROM visits WHERE daily_id=? ORDER BY arrived_at').bind(c.req.param('id')).all<any>()).results;
+  return c.json({ photos: rows, visits });
+});
+
+// ───────── AS 방문: 한 방문 = 한 카드. 오늘 AS 일보에 한 줄로 덧붙는다 ─────────
+const RESULT_KO: Record<string, string> = { done: '완료', revisit: '재방문', quote: '견적' };
+app.post('/api/visits', async (c) => {
+  const m = mem(c, 'member');
+  const b = await body(c);
+  const prev = await seenClient(c, m.orgId, b.clientId);
+  if (prev) return c.json({ ok: true, id: prev, duplicate: true });
+  const siteId = String(b.siteId || '');
+  const place = str(b.place, 80, '장소');
+  const text = str(b.body, 2000, '내용', false);
+  const result = ['done', 'revisit', 'quote'].includes(b.result) ? b.result : 'done';
+  const revisitDay = str(b.revisitDay, 10, '재방문 날짜', false);
+  if (revisitDay && !isDay(revisitDay)) throw bad('재방문 날짜를 확인해 주세요.');
+  if (result === 'revisit' && !revisitDay) throw bad('재방문 날짜를 골라 주세요.');
+  const parts = str(b.parts, 200, '부품', false);
+  const signer = str(b.signer, 30, '확인자', false);
+  const noSign = str(b.noSignReason, 60, '서명 못 받은 이유', false);
+  const sign = typeof b.sign === 'string' ? b.sign : '';
+  if (!sign && !noSign) throw bad('고객 서명을 받거나, 못 받은 이유를 골라 주세요.');
+  let signBytes: ArrayBuffer | null = null;
+  if (sign) {
+    const mm = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(sign);
+    if (!mm || mm[1].length > 200_000) throw bad('서명 그림을 다시 그려 주세요.');
+    const bin = atob(mm[1]);
+    const u = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+    signBytes = u.buffer;
+  }
+  const day = kstDay();
+  const arrivedAt = typeof b.arrivedAt === 'string' && /^\d{2}:\d{2}$/.test(b.arrivedAt) ? b.arrivedAt : kstTime();
+  const line = [`${place}`, `결과 ${RESULT_KO[result]}${result === 'revisit' ? ` ${revisitDay}` : ''}`, text, parts && `부품 ${parts}`,
+    sign ? `확인 ${signer || '고객'}(서명)` : `서명 없음(${noSign})`].filter(Boolean).join(' / ');
+  const r = await saveDaily(c, siteId, day, line, b.tags);
+  if (r.site.kind_id) {
+    const k = await c.env.DB.prepare('SELECT mode FROM kinds WHERE id=?').bind(r.site.kind_id).first<any>();
+    if (k?.mode !== 'as') { /* 시공 현장에서도 방문 기록은 허용(하자 처리 등) */ }
+  }
+  const id = newId('v_');
+  await c.env.DB.prepare(`INSERT INTO visits (id,org_id,daily_id,place,arrived_at,done_at,body,result,revisit_day,parts,signer,no_sign_reason,author_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .bind(id, m.orgId, r.id, place, arrivedAt, kstTime(), text, result, revisitDay, parts, signer, sign ? '' : noSign, c.get('me').id, nowIso()).run();
+  if (signBytes) await addPhoto(c, m.orgId, r.id, 'image/png', signBytes, 'sign', `${place} 확인`, id);
+  await rememberClient(c, m.orgId, b.clientId, id);
+  if (r.tags.includes('안전')) await later(c, notify(c.env, m.orgId, ['owner', 'admin'], { title: `[안전] ${r.site.name}`, body: line.slice(0, 120), url: `/#d-${r.id}`, tag: 'safety-' + r.id, urgent: true }, 'safety', `safety:${id}`));
+  return c.json({ ok: true, id, dailyId: r.id, tags: r.tags });
+});
+
+// 최근 다녀온 장소(칩으로 한 번에 고르기)
+app.get('/api/visits/places', async (c) => {
+  const m = mem(c, 'member');
+  const rows = (await c.env.DB.prepare(`SELECT v.place, MAX(v.created_at) AS last FROM visits v JOIN dailies d ON d.id=v.daily_id
+    WHERE v.org_id=? AND v.author_id=? AND (? = '' OR d.site_id=?) GROUP BY v.place ORDER BY last DESC LIMIT 8`)
+    .bind(m.orgId, c.get('me').id, c.req.query('site') || '', c.req.query('site') || '').all<any>()).results;
+  return c.json(rows.map((r) => r.place));
+});
+
+// ───────── 관리자 처리함: 확인할 것만, 표시 있는 것 먼저 ─────────
+async function approvableWhere(c: C, m: { orgId: string; role: Role }) {
+  const admin = ROLE_RANK[m.role] >= ROLE_RANK.admin;
+  return { admin, cond: admin ? '1' : 'd.site_id IN (SELECT site_id FROM site_members WHERE user_id=? AND can_approve=1)', args: admin ? [] : [c.get('me').id] };
+}
+
+app.get('/api/inbox', async (c) => {
+  const m = mem(c, 'member');
+  const me = c.get('me');
+  const w = await approvableWhere(c, m);
+  const selfOk = m.role === 'owner' ? 1 : 0;
+  const rows = (await c.env.DB.prepare(`SELECT d.id, d.day, d.raw, d.tags, d.state, d.updated_at, s.name AS site, s.id AS siteId, a.name AS author,
+      (SELECT COUNT(*) FROM photos p WHERE p.daily_id=d.id AND p.kind='photo') AS photo_count,
+      (SELECT COUNT(*) FROM visits v WHERE v.daily_id=d.id) AS visit_count
+    FROM dailies d JOIN sites s ON s.id=d.site_id JOIN users a ON a.id=d.author_id
+    WHERE d.org_id=? AND d.state='pending' AND d.hidden=0 AND (d.author_id!=? OR ?) AND ${w.cond}
+    ORDER BY CASE WHEN d.tags LIKE '%안전%' THEN 0 WHEN d.tags!='' THEN 1 ELSE 2 END, d.day, d.updated_at LIMIT 200`)
+    .bind(m.orgId, me.id, selfOk, ...w.args).all<any>()).results;
+  return c.json(rows.map((r) => ({ id: r.id, day: r.day, site: r.site, siteId: r.siteId, author: r.author, preview: r.raw.slice(0, 200), length: r.raw.length,
+    tags: String(r.tags || '').split(',').filter(Boolean), photos: r.photo_count, visits: r.visit_count, updatedAt: r.updated_at })));
+});
+
+// 한꺼번에 승인(반려는 사유가 필요해 한 건씩)
+app.post('/api/review/bulk', async (c) => {
+  const m = mem(c, 'member');
+  const me = c.get('me');
+  const b = await body(c);
+  const ids: string[] = (Array.isArray(b.ids) ? b.ids : []).map(String).slice(0, 100);
+  if (!ids.length) throw bad('승인할 일보를 골라 주세요.');
+  const w = await approvableWhere(c, m);
+  let ok = 0; const skipped: string[] = [];
+  for (const id of ids) {
+    const d = await c.env.DB.prepare(`SELECT d.id, d.author_id FROM dailies d WHERE d.id=? AND d.org_id=? AND d.state='pending' AND d.hidden=0 AND ${w.cond}`).bind(id, m.orgId, ...w.args).first<any>();
+    if (!d || (d.author_id === me.id && m.role !== 'owner')) { skipped.push(id); continue; }
+    await c.env.DB.prepare(`UPDATE dailies SET state='approved', reviewer_id=?, review_note='', reviewed_at=?, updated_at=? WHERE id=?`).bind(me.id, nowIso(), nowIso(), id).run();
+    await audit(c.env, m.orgId, me.id, 'daily.approve', id, '한꺼번에');
+    ok++;
+  }
+  return c.json({ ok: true, approved: ok, skipped });
+});
+
+// 잘못 올린 일보 숨기기(지우지 않음, 기록 남김)
+app.post('/api/dailies/:id/hide', async (c) => {
+  const m = mem(c, 'admin');
+  const b = await body(c);
+  const hidden = b.hidden === false ? 0 : 1;
+  const reason = str(b.reason, 100, '이유', hidden === 1);
+  const r = await c.env.DB.prepare('UPDATE dailies SET hidden=?, updated_at=? WHERE id=? AND org_id=?').bind(hidden, nowIso(), c.req.param('id'), m.orgId).run();
+  if (!r.meta.changes) throw new HttpError(404, '일보를 찾을 수 없습니다.');
+  await audit(c.env, m.orgId, c.get('me').id, hidden ? 'daily.hide' : 'daily.unhide', c.req.param('id'), reason);
+  return c.json({ ok: true });
+});
+
+// ───────── 대표 하루 한 장: 내가 소유자·관리자인 회사 전부 ─────────
+app.get('/api/overview', async (c) => {
+  const me = c.get('me');
+  const today = kstDay();
+  const orgs = (await c.env.DB.prepare(`SELECT o.id, o.name, m.role FROM members m JOIN orgs o ON o.id=m.org_id WHERE m.user_id=? AND m.status='active' AND m.role IN ('owner','admin') ORDER BY o.name`).bind(me.id).all<any>()).results;
+  const out = [];
+  for (const o of orgs) {
+    const sites = (await c.env.DB.prepare(`SELECT id, name FROM sites WHERE org_id=? AND state='active' ORDER BY name`).bind(o.id).all<any>()).results;
+    const got = (await c.env.DB.prepare(`SELECT d.id, d.site_id, d.state, d.tags, d.raw, s.name AS site FROM dailies d JOIN sites s ON s.id=d.site_id WHERE d.org_id=? AND d.day=? AND d.hidden=0`).bind(o.id, today).all<any>()).results;
+    const wrote = new Set(got.map((g: any) => g.site_id));
+    const signals = got.filter((g: any) => g.tags).map((g: any) => ({ id: g.id, site: g.site, tags: String(g.tags).split(',').filter(Boolean), preview: g.raw.slice(-140) }))
+      .sort((a: any, b: any) => (b.tags.includes('안전') ? 1 : 0) - (a.tags.includes('안전') ? 1 : 0));
+    const decisions = (await c.env.DB.prepare(`SELECT id, title, due, detail FROM decisions WHERE org_id=? AND status='pending' ORDER BY CASE WHEN due='' THEN 1 ELSE 0 END, due, created_at LIMIT 10`).bind(o.id).all<any>()).results
+      .map((d: any) => ({ ...d, detail: d.detail.slice(0, 160) }));
+    const deadlines = (await c.env.DB.prepare(`SELECT id, due, title FROM deadlines WHERE org_id=? AND status='open' AND due<=? ORDER BY due LIMIT 10`).bind(o.id, addDays(today, 7)).all<any>()).results;
+    const pending = (await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies WHERE org_id=? AND state='pending' AND hidden=0`).bind(o.id).first<any>()).n;
+    out.push({ id: o.id, name: o.name, role: o.role, canDecide: o.role === 'owner', sites: sites.length, wrote: wrote.size,
+      missing: sites.filter((s: any) => !wrote.has(s.id)).map((s: any) => s.name), pending, signals, decisions, deadlines });
+  }
+  return c.json({ today, orgs: out });
+});
+
+// ───────── 휴대폰 알림 켜기 ─────────
+const PUSH_HOSTS = [/^fcm\.googleapis\.com$/, /(^|\.)push\.apple\.com$/, /^updates\.push\.services\.mozilla\.com$/, /(^|\.)notify\.windows\.com$/, /^push\.services\.mozilla\.com$/];
+app.get('/api/push/key', (c) => c.json({ key: c.env.VAPID_PUBLIC || null }));
+app.post('/api/push/subscribe', async (c) => {
+  const b = await body(c);
+  const endpoint = str(b.endpoint, 1000, '알림 주소');
+  let u: URL;
+  try { u = new URL(endpoint); } catch { throw bad('알림 주소가 올바르지 않습니다.'); }
+  if (u.protocol !== 'https:' || !PUSH_HOSTS.some((r) => r.test(u.hostname))) throw bad('지원하지 않는 알림 서비스입니다.');
+  const p256dh = str(b.keys?.p256dh, 200, '알림 키'), auth = str(b.keys?.auth, 100, '알림 키');
+  const h = await sha256(endpoint);
+  await c.env.DB.prepare(`INSERT INTO push_subs (endpoint_hash,user_id,endpoint,p256dh,auth,created_at) VALUES (?,?,?,?,?,?)
+    ON CONFLICT(endpoint_hash) DO UPDATE SET user_id=excluded.user_id, p256dh=excluded.p256dh, auth=excluded.auth`).bind(h, c.get('me').id, endpoint, p256dh, auth, nowIso()).run();
+  await audit(c.env, c.get('mem')?.orgId ?? null, c.get('me').id, 'push.on', u.hostname);
+  return c.json({ ok: true });
+});
+app.delete('/api/push/subscribe', async (c) => {
+  const b = await body(c);
+  await c.env.DB.prepare('DELETE FROM push_subs WHERE endpoint_hash=? AND user_id=?').bind(await sha256(String(b.endpoint || '')), c.get('me').id).run();
+  return c.json({ ok: true });
+});
+app.post('/api/push/test', async (c) => {
+  const n = await notify(c.env, c.get('mem')?.orgId ?? '', [], { title: '알림 시험', body: '이렇게 알림이 옵니다.', url: '/#home', tag: 'test', urgent: true }, 'test', `test:${Date.now()}`, c.get('me').id);
+  return c.json({ ok: true, sent: n });
+});
+
+// 휴대폰 분실 등: 그 사람의 이 회사 로그인을 모두 끊는다
+app.post('/api/members/:userId/logout', async (c) => {
+  const m = mem(c, 'admin');
+  const uid = c.req.param('userId');
+  const t = await c.env.DB.prepare('SELECT role FROM members WHERE org_id=? AND user_id=?').bind(m.orgId, uid).first<any>();
+  if (!t) throw new HttpError(404, '구성원을 찾을 수 없습니다.');
+  if (m.role !== 'owner' && (t.role === 'owner' || t.role === 'admin')) throw new HttpError(403, '관리자·소유자는 소유자만 할 수 있습니다.');
+  const r = await c.env.DB.prepare('DELETE FROM sessions WHERE user_id=? AND org_id=?').bind(uid, m.orgId).run();
+  await audit(c.env, m.orgId, c.get('me').id, 'member.logout', uid, `${r.meta.changes}개`);
+  return c.json({ ok: true, ended: r.meta.changes });
+});
+
 app.all('/api/*', () => { throw new HttpError(404, '없는 주소입니다.'); });
 
-export default app;
+export { app };
+export default { fetch: app.fetch, scheduled };

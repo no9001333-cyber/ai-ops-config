@@ -1,0 +1,207 @@
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { app } from '../src/index';
+import { makeD1 } from './d1shim';
+import { kstDay, addDays } from '../src/util';
+import { notify, summaryAlerts } from '../src/alerts';
+import { makeVapidKeys } from '../src/push';
+
+const TODAY = kstDay();
+const ORIGIN = 'http://app.test';
+let env: any;
+
+class Client {
+  cookie = '';
+  constructor(public email: string) {}
+  async raw(method: string, path: string, init: RequestInit = {}) {
+    return app.request(ORIGIN + path, { method, ...init, headers: { Origin: ORIGIN, ...(this.cookie ? { Cookie: this.cookie } : {}), ...(init.headers || {}) } }, env);
+  }
+  async call(method: string, path: string, body?: unknown) {
+    const res = await this.raw(method, path, { headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+    const sc = res.headers.get('set-cookie');
+    if (sc && sc.startsWith('fa_sid=')) this.cookie = sc.split(';')[0];
+    const ct = res.headers.get('content-type') || '';
+    return { status: res.status, data: ct.includes('json') ? await res.json() : await res.text() } as { status: number; data: any };
+  }
+  async login(invite?: string) {
+    const r = await this.call('POST', '/api/auth/request', { email: this.email });
+    await this.call('POST', '/api/auth/verify', { email: this.email, code: r.data.devCode, invite });
+    return this;
+  }
+}
+async function setup(name = '시험건설') {
+  const owner = await new Client('boss@co.kr').login();
+  const org = (await owner.call('POST', '/api/orgs', { name })).data.orgId;
+  const kinds = (await owner.call('GET', '/api/kinds')).data;
+  const tel = kinds.find((k: any) => k.name.startsWith('정보통신'));
+  const as = kinds.find((k: any) => k.mode === 'as');
+  const s1 = (await owner.call('POST', '/api/sites', { name: 'A현장', kindId: tel.id })).data.id;
+  const sa = (await owner.call('POST', '/api/sites', { name: 'AS팀', kindId: as.id })).data.id;
+  return { owner, org, s1, sa };
+}
+async function invite(by: Client, email: string, role: string, siteIds: string[] = []) {
+  const r = await by.call('POST', '/api/invites', { email, role, siteIds });
+  const token = new URL(r.data.link).searchParams.get('invite')!;
+  return new Client(email).login(token);
+}
+const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+
+beforeEach(() => { env = { DB: makeD1(), DEV_MODE: '1', OTP_PEPPER: 'test' }; vi.restoreAllMocks(); });
+
+describe('현장 한 화면', () => {
+  it('같은 날 다시 올리면 한 일보에 이어 붙고, 안전 표시가 자동으로 붙는다', async () => {
+    const { owner, s1 } = await setup();
+    const w = await invite(owner, 'w@co.kr', 'member', [s1]);
+    const a = (await w.call('POST', '/api/dailies', { siteId: s1, raw: '101동 배관 입선' })).data;
+    const b = (await w.call('POST', '/api/dailies', { siteId: s1, raw: '3층 개구부 추락 위험 발견' })).data;
+    expect(b.id).toBe(a.id);
+    expect(b.appended).toBe(true);
+    expect(b.tags).toContain('안전');
+    const d = (await w.call('GET', `/api/dailies/${a.id}`)).data;
+    expect(d.raw.split('\n').length).toBe(2);
+    const board = (await w.call('GET', '/api/board')).data;
+    expect(board.mineToday.length).toBe(1);
+  });
+  it('앞날짜·30일 넘은 날짜는 막는다', async () => {
+    const { owner, s1 } = await setup();
+    expect((await owner.call('POST', '/api/dailies', { siteId: s1, day: addDays(TODAY, 1), raw: 'x' })).status).toBe(400);
+    expect((await owner.call('POST', '/api/dailies', { siteId: s1, day: addDays(TODAY, -31), raw: 'x' })).status).toBe(400);
+  });
+  it('주민번호·계좌는 띄어쓰기·전각·말로 써도 막고, 전화·일련번호는 통과', async () => {
+    const { owner, s1 } = await setup();
+    for (const bad of ['9001011234567', '900101 1234567', '９００１０１－１２３４５６７', '계좌 110.123.456789']) {
+      expect((await owner.call('POST', '/api/dailies', { siteId: s1, raw: bad })).status).toBe(422);
+    }
+    for (const ok of ['감리 010-1234-5678', '장비 일련번호 2311-0045-8712', '101, 102, 103동']) {
+      expect((await owner.call('POST', '/api/dailies', { siteId: s1, raw: ok })).status).toBe(200);
+    }
+  });
+  it('배정 안 된 현장은 직원 상황판·목록에 안 보인다', async () => {
+    const { owner, s1, sa } = await setup();
+    const w = await invite(owner, 'w@co.kr', 'member', [s1]);
+    const sites = (await w.call('GET', '/api/sites')).data;
+    expect(sites.map((s: any) => s.id)).toEqual([s1]);
+    expect((await w.call('GET', '/api/board')).data.sites.map((s: any) => s.id)).toEqual([s1]);
+    expect((await w.call('POST', '/api/dailies', { siteId: sa, raw: 'x' })).status).toBe(403);
+  });
+  it('사진은 오늘 일보에 붙고, 다른 회사는 못 본다', async () => {
+    const { owner, s1 } = await setup();
+    const fd = new FormData();
+    fd.set('siteId', s1); fd.set('caption', '3층 배관');
+    fd.set('file', new Blob([Uint8Array.from(atob(PNG.split(',')[1]), (ch) => ch.charCodeAt(0))], { type: 'image/png' }), 'a.png');
+    const r = await owner.raw('POST', '/api/photos', { body: fd });
+    expect(r.status).toBe(200);
+    const { id, dailyId } = await r.json() as any;
+    expect((await owner.raw('GET', `/api/photos/${id}`)).headers.get('content-type')).toBe('image/png');
+    const list = (await owner.call('GET', `/api/dailies/${dailyId}/photos`)).data;
+    expect(list.photos.length).toBe(1);
+    const other = await new Client('x@other.kr').login();
+    await other.call('POST', '/api/orgs', { name: '남의회사' });
+    expect((await other.raw('GET', `/api/photos/${id}`)).status).toBe(404);
+    const big = new FormData(); big.set('siteId', s1); big.set('file', new Blob([new Uint8Array(700 * 1024)], { type: 'image/jpeg' }), 'b.jpg');
+    expect((await owner.raw('POST', '/api/photos', { body: big })).status).toBe(400);
+  });
+});
+
+describe('AS 방문', () => {
+  it('서명이나 못 받은 이유가 있어야 하고, 방문마다 한 줄씩 붙는다', async () => {
+    const { owner, sa } = await setup();
+    const g = await invite(owner, 'g@co.kr', 'member', [sa]);
+    expect((await g.call('POST', '/api/visits', { siteId: sa, place: '푸른마을 101-1203', body: '월패드 불량' })).status).toBe(400);
+    const v1 = (await g.call('POST', '/api/visits', { siteId: sa, place: '푸른마을 101-1203', body: '월패드 교체', parts: '월패드 1', signer: '입주민', sign: PNG, clientId: 'visit-0001' })).data;
+    const v2 = (await g.call('POST', '/api/visits', { siteId: sa, place: '푸른마을 관리사무소', body: '확인 필요', result: 'revisit', revisitDay: addDays(TODAY, 3), noSignReason: '부재' })).data;
+    expect(v2.dailyId).toBe(v1.dailyId);
+    const again = (await g.call('POST', '/api/visits', { siteId: sa, place: '푸른마을 101-1203', body: '월패드 교체', signer: '입주민', sign: PNG, clientId: 'visit-0001' })).data;
+    expect(again.duplicate).toBe(true);
+    const d = (await g.call('GET', `/api/dailies/${v1.dailyId}`)).data;
+    expect(d.raw).toContain('결과 완료');
+    expect(d.raw).toContain('서명 없음(부재)');
+    const ph = (await g.call('GET', `/api/dailies/${v1.dailyId}/photos`)).data;
+    expect(ph.visits.length).toBe(2);
+    expect(ph.photos.filter((p: any) => p.kind === 'sign').length).toBe(1);
+    expect((await g.call('GET', `/api/visits/places?site=${sa}`)).data[0]).toBe('푸른마을 관리사무소');
+  });
+});
+
+describe('관리자 처리함', () => {
+  it('안전 표시 먼저, 한꺼번에 승인, 자기 것은 건너뜀, 숨기기', async () => {
+    const { owner, s1 } = await setup();
+    const adm = await invite(owner, 'a@co.kr', 'admin');
+    const w = await invite(owner, 'w@co.kr', 'member', [s1]);
+    const w2 = await invite(owner, 'w2@co.kr', 'member', [s1]);
+    const plain = (await w.call('POST', '/api/dailies', { siteId: s1, raw: '배관 입선' })).data.id;
+    const danger = (await w2.call('POST', '/api/dailies', { siteId: s1, raw: '비계 흔들림 위험' })).data.id;
+    const mine = (await adm.call('POST', '/api/dailies', { siteId: s1, raw: '점검' })).data.id;
+    const inbox = (await adm.call('GET', '/api/inbox')).data;
+    expect(inbox[0].id).toBe(danger);
+    expect(inbox.map((x: any) => x.id)).not.toContain(mine);
+    const r = (await adm.call('POST', '/api/review/bulk', { ids: [plain, mine] })).data;
+    expect(r.approved).toBe(1);
+    expect(r.skipped).toEqual([mine]);
+    expect((await w.call('POST', `/api/dailies/${danger}/hide`, { reason: 'x' })).status).toBe(403);
+    expect((await adm.call('POST', `/api/dailies/${danger}/hide`, { reason: '중복' })).status).toBe(200);
+    expect((await adm.call('GET', '/api/inbox')).data.length).toBe(0);
+  });
+  it('기기 분실: 그 사람 로그인을 끊는다', async () => {
+    const { owner, s1 } = await setup();
+    const w = await invite(owner, 'w@co.kr', 'member', [s1]);
+    const uid = (await w.call('GET', '/api/me')).data.me.id;
+    expect((await owner.call('POST', `/api/members/${uid}/logout`)).data.ended).toBe(1);
+    expect((await w.call('GET', '/api/me')).status).toBe(401);
+  });
+});
+
+describe('대표 하루 한 장', () => {
+  it('여러 회사를 한 번에 보고, 다른 회사 안건도 바로 결정', async () => {
+    const { owner } = await setup('이엠테크');
+    const o2 = (await owner.call('POST', '/api/orgs', { name: '칸리조트' })).data.orgId;
+    const q = (await owner.call('POST', '/api/decisions', { title: '외벽 보수 업체 선정' })).data.id; // 지금 보는 회사 = 칸리조트
+    const o1 = (await owner.call('GET', '/api/me')).data.orgs.find((o: any) => o.name === '이엠테크').id;
+    await owner.call('POST', '/api/me/org', { orgId: o1 });
+    const ov = (await owner.call('GET', '/api/overview')).data;
+    expect(ov.orgs.map((o: any) => o.name).sort()).toEqual(['이엠테크', '칸리조트']);
+    expect(ov.orgs.find((o: any) => o.id === o2).decisions[0].id).toBe(q);
+    expect((await owner.call('POST', `/api/decisions/${q}/decide`, { status: 'go' })).status).toBe(200);
+    const stranger = await new Client('s@x.kr').login();
+    await stranger.call('POST', '/api/orgs', { name: '남' });
+    expect((await stranger.call('POST', `/api/decisions/${q}/decide`, { status: 'stop' })).status).toBe(403);
+  });
+  it('알림 주소는 알려진 푸시 서비스만', async () => {
+    const { owner } = await setup();
+    expect((await owner.call('POST', '/api/push/subscribe', { endpoint: 'https://169.254.169.254/x', keys: { p256dh: 'a', auth: 'b' } })).status).toBe(400);
+    expect((await owner.call('POST', '/api/push/subscribe', { endpoint: 'https://fcm.googleapis.com/fcm/send/abc', keys: { p256dh: 'BAAA', auth: 'AAAA' } })).status).toBe(200);
+  });
+  it('설치 키는 소유자가 생긴 뒤엔 못 쓴다', async () => {
+    env.SETUP_TOKEN = 'x'.repeat(30);
+    await setup();
+    expect((await new Client('h@x.kr').call('POST', '/api/auth/setup', { token: 'x'.repeat(30), email: 'h@x.kr' })).status).toBe(403);
+  });
+});
+
+describe('알림 규칙', () => {
+  async function withSub() {
+    const { owner, org, s1 } = await setup();
+    Object.assign(env, await makeVapidKeys());
+    const kp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']) as CryptoKeyPair;
+    const pub = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey) as ArrayBuffer))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    await owner.call('POST', '/api/push/subscribe', { endpoint: 'https://fcm.googleapis.com/fcm/send/abc', keys: { p256dh: pub, auth: 'AAAAAAAAAAAAAAAAAAAAAA' } });
+    const calls: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (u: any) => { calls.push(String(u)); return new Response('', { status: 201 }); });
+    return { owner, org, s1, calls };
+  }
+  it('같은 알림은 한 번, 보통 알림은 하루 3건까지(밤엔 안전만)', async () => {
+    const { org, calls } = await withSub();
+    const night = (() => { const h = Number(new Date(Date.now() + 9 * 3600e3).toISOString().slice(11, 13)); return h >= 21 || h < 7; })();
+    expect(await notify(env, org, ['owner'], { title: 't', body: 'b', urgent: true }, 'safety', 'k1')).toBe(1);
+    expect(await notify(env, org, ['owner'], { title: 't', body: 'b', urgent: true }, 'safety', 'k1')).toBe(0);
+    let n = 0;
+    for (let i = 0; i < 5; i++) n += await notify(env, org, ['owner'], { title: 't', body: 'b' }, 'decision', 'q' + i);
+    expect(n).toBe(night ? 0 : 3);
+    expect(calls.length).toBe(1 + n);
+  });
+  it('하루 요약에 안 들어온 현장이 나온다', async () => {
+    const { calls } = await withSub();
+    const h = Number(new Date(Date.now() + 9 * 3600e3).toISOString().slice(11, 13));
+    await summaryAlerts(env);
+    expect(calls.length).toBe(h >= 21 || h < 7 ? 0 : 1);
+  });
+});

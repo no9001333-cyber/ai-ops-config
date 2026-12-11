@@ -19,3 +19,7 @@ APP_NAME = "현장일보"
 AI_MODEL = "claude-opus-5-5"
 DEV_MODE = "0"
 # 비밀값은 wrangler secret put 으로만 넣는다: ANTHROPIC_API_KEY, OTP_PEPPER, RESEND_API_KEY, MAIL_FROM
+
+# 알림 예약: 23:00 UTC = 한국 08:00(마감), 09:30 UTC = 한국 18:30(하루 요약)
+[triggers]
+crons = ["0 23 * * *", "30 9 * * *"]
