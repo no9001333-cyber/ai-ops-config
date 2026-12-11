@@ -89,7 +89,7 @@ async function adminKinds(ad) {
   const form = (k = {}) => `<form data-k="${esc(k.id || '')}"><label>양식 이름</label><input name="name" required maxlength="40" value="${esc(k.name || '')}">
     <label>정리 항목 (한 줄에 하나, 최대 15)</label><textarea name="items" style="min-height:120px">${esc((k.items || []).join('\n'))}</textarea>
     <label>꼭 확인할 것 (빠지면 표시, 한 줄에 하나)</label><textarea name="checks" style="min-height:80px">${esc((k.checks || []).join('\n'))}</textarea>
-    <label>입력 방식</label><select name="mode"><option value="daily" ${k.mode !== 'as' ? 'selected' : ''}>시공 일보 (하루 한 장에 이어 쓰기)</option><option value="as" ${k.mode === 'as' ? 'selected' : ''}>AS 방문 (방문마다 카드·서명)</option></select>
+    <label>입력 방식</label><select name="mode"><option value="daily" ${!k.mode || k.mode === 'daily' ? 'selected' : ''}>시공 일보 (하루 한 장에 이어 쓰기)</option><option value="as" ${k.mode === 'as' ? 'selected' : ''}>AS 방문 (방문마다 카드·서명)</option><option value="office" ${k.mode === 'office' ? 'selected' : ''}>사무·기획 업무 기록</option></select>
     <label>정리 기준 (자동 정리에 알려 줄 현장 특성)</label><input name="guide" maxlength="300" value="${esc(k.guide || '')}">
     <div class="btns"><button class="main small">${k.id ? '저장' : '추가'}</button></div><p class="hint" data-m></p></form>`;
   ad.innerHTML = `<p class="meta">현장 유형마다 일보 정리 항목이 다릅니다. 고치면 그 뒤에 쓰는 일보부터 적용됩니다.</p>

@@ -285,7 +285,10 @@ describe('3회차 보완: 표시·민감·고친 기록', () => {
     expect(findSensitive('900101,1234567')).toContain('주민등록번호로 보이는 숫자');
     expect(findSensitive('900101/1234567')).toContain('주민등록번호로 보이는 숫자');
     expect(findSensitive('110-123-456789 신한으로')).toContain('계좌번호로 보이는 숫자');
-    expect(findSensitive('일당은 18만원')).toContain('급여 금액');
+    expect(findSensitive('월급은 350만원')).toContain('급여 금액');
+    expect(findSensitive('외주 스태프 일당 18만원')).toEqual([]);
+    expect(findSensitive('법인등록번호 110111-1234567')).toEqual([]);
+    expect(findSensitive('ghp_abcdefghijklmnopqrstuvwxyz12')).toContain('인증 키·토큰');
     expect(findSensitive('고혈압 약 복용')).toContain('건강 정보');
     expect(findSensitive('1202 1203 1204호 점검')).toEqual([]);
   });
@@ -298,5 +301,36 @@ describe('3회차 보완: 표시·민감·고친 기록', () => {
     expect(d.tags).toContain('안전');
     const rev = env.DB.prepare('SELECT raw FROM daily_revisions WHERE daily_id=?').bind(id);
     expect((await rev.all()).results[0].raw).toContain('추락');
+  });
+});
+describe('세정 베타 보완: 사무·광고 문장 오탐', () => {
+  it('지표·투자 문장은 안전 아님, 공연 위험은 안전', () => {
+    for (const t of ['등기부상 소유자 확인', 'CTR 떨어졌음', 'PF 사고 사업장 검토', '화재보험 갱신', '리스크 흔들림·균열', '연기 남은 장면', 'TBM 주제 밀폐공간'])
+      expect(autoTags(t), t).not.toContain('안전');
+    for (const t of ['관객 쏠림으로 밀림 발생', '리깅 볼트 풀림', '엘리베이터 갇힘', '턱끈 안 맨 작업자'])
+      expect(autoTags(t), t).toContain('안전');
+  });
+});
+describe('세정 베타 보완: 결정권·팀 승인', () => {
+  it('소유자는 계열사 대표를 소유자로 초대해 그 회사 안건을 직접 결정하게 한다', async () => {
+    const { owner } = await setup();
+    const ceo = await invite(owner, 'ceo2@co.kr', 'owner');
+    const q = (await owner.call('POST', '/api/decisions', { title: '구독 갱신' })).data;
+    expect((await ceo.call('POST', `/api/decisions/${q.id}/decide`, { status: 'go' })).status).toBe(200);
+  });
+  it('팀장에게 한 사람만 승인권을 주고, 관리자는 내 공간만 처리함에서 본다', async () => {
+    const { owner, s1, sa } = await setup();
+    const lead = await invite(owner, 'lead@co.kr', 'member', [s1]);
+    const w = await invite(owner, 'w@co.kr', 'member', [s1]);
+    const leadId = (await lead.call('GET', '/api/me')).data.me.id;
+    expect((await owner.call('PATCH', `/api/sites/${s1}/members/${leadId}`, { canApprove: true })).status).toBe(200);
+    const d = (await w.call('POST', '/api/dailies', { siteId: s1, raw: '배관 입선' })).data.id;
+    expect((await lead.call('POST', `/api/dailies/${d}/review`, { action: 'approve' })).status).toBe(200);
+    const adm = await invite(owner, 'adm@co.kr', 'admin');
+    const admId = (await adm.call('GET', '/api/me')).data.me.id;
+    await owner.call('PATCH', `/api/sites/${sa}/members/${admId}`, { canApprove: true });
+    await w.call('POST', '/api/dailies', { siteId: s1, raw: '케이블 포설' });
+    expect((await adm.call('GET', '/api/inbox')).data.length).toBe(1);
+    expect((await adm.call('GET', '/api/inbox?mine=1')).data.length).toBe(0);
   });
 });

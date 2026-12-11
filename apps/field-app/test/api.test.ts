@@ -70,11 +70,11 @@ describe('로그인', () => {
 });
 
 describe('회사와 권한', () => {
-  it('회사를 만들면 소유자, 기본 양식 6개', async () => {
+  it('회사를 만들면 소유자, 기본 양식 8개(사무·행사 포함)', async () => {
     const { owner } = await setupOrg();
     const me = (await owner.call('GET', '/api/me')).data;
     expect(me.org.role).toBe('owner');
-    expect((await owner.call('GET', '/api/kinds')).data.length).toBe(6);
+    expect((await owner.call('GET', '/api/kinds')).data.length).toBe(8);
   });
   it('다른 회사 자료는 안 보인다', async () => {
     const { s1 } = await setupOrg();

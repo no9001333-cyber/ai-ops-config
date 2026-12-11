@@ -287,7 +287,7 @@ function kindFields(b: Record<string, any>) {
   if (items.length < 1 || items.length > 15) throw bad('정리 항목은 1~15개로 정해 주세요.');
   if (new Set(items).size !== items.length) throw bad('정리 항목 이름이 겹칩니다.');
   if (checks.length > 10) throw bad('꼭 확인할 것은 10개까지입니다.');
-  return { name: str(b.name, 40, '양식 이름'), items, checks, guide: str(b.guide, 300, '정리 기준', false), mode: b.mode === 'as' ? 'as' : 'daily' };
+  return { name: str(b.name, 40, '양식 이름'), items, checks, guide: str(b.guide, 300, '정리 기준', false), mode: ['as', 'office'].includes(b.mode) ? b.mode : 'daily' };
 }
 
 app.post('/api/kinds', async (c) => {
@@ -384,6 +384,19 @@ app.put('/api/sites/:id/members', async (c) => {
     ...list.map((x) => c.env.DB.prepare('INSERT INTO site_members (site_id,user_id,can_approve) VALUES (?,?,?)').bind(siteId, x.userId, x.canApprove ? 1 : 0)),
   ]);
   await audit(c.env, m.orgId, c.get('me').id, 'site.members', siteId, `${list.length}명`);
+  return c.json({ ok: true });
+});
+
+// 한 사람만 배정·승인권 바꾸기(전체 목록을 다시 보내지 않아도 됨). remove=true 면 배정 해제.
+app.patch('/api/sites/:id/members/:userId', async (c) => {
+  const m = mem(c, 'admin');
+  const siteId = c.req.param('id'), uid = c.req.param('userId');
+  if (!(await c.env.DB.prepare('SELECT 1 FROM sites WHERE id=? AND org_id=?').bind(siteId, m.orgId).first())) throw new HttpError(404, '현장을 찾을 수 없습니다.');
+  if (!(await c.env.DB.prepare(`SELECT 1 FROM members WHERE org_id=? AND user_id=? AND status='active'`).bind(m.orgId, uid).first())) throw bad('회사 구성원이 아닙니다.');
+  const b = await body(c);
+  if (b.remove === true) await c.env.DB.prepare('DELETE FROM site_members WHERE site_id=? AND user_id=?').bind(siteId, uid).run();
+  else await c.env.DB.prepare(`INSERT INTO site_members (site_id,user_id,can_approve) VALUES (?,?,?) ON CONFLICT(site_id,user_id) DO UPDATE SET can_approve=excluded.can_approve`).bind(siteId, uid, b.canApprove ? 1 : 0).run();
+  await audit(c.env, m.orgId, c.get('me').id, 'site.members', siteId, `${uid} ${b.remove ? '해제' : b.canApprove ? '승인권' : '배정'}`);
   return c.json({ ok: true });
 });
 
@@ -666,8 +679,8 @@ app.post('/api/invites', async (c) => {
   const email = str(b.email, 200, '이메일').toLowerCase();
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw bad('이메일 형식을 확인해 주세요.');
   const role = b.role as Role;
-  if (!['admin', 'member', 'viewer'].includes(role)) throw bad('등급을 골라 주세요.');
-  if (role === 'admin' && m.role !== 'owner') throw new HttpError(403, '관리자 초대는 소유자만 할 수 있습니다.');
+  if (!['owner', 'admin', 'member', 'viewer'].includes(role)) throw bad('등급을 골라 주세요.');
+  if ((role === 'admin' || role === 'owner') && m.role !== 'owner') throw new HttpError(403, '관리자·소유자 초대는 소유자만 할 수 있습니다.');
   const siteIds: string[] = Array.isArray(b.siteIds) ? b.siteIds.map(String) : [];
   if (siteIds.length) {
     const ok = (await c.env.DB.prepare(`SELECT id FROM sites WHERE org_id=?`).bind(m.orgId).all<any>()).results.map((r) => r.id);
@@ -926,6 +939,9 @@ app.get('/api/inbox', async (c) => {
   const m = mem(c, 'member');
   const me = c.get('me');
   const w = await approvableWhere(c, m);
+  const q = c.req.query();
+  if (q.mine === '1' && w.admin) { w.cond = 'd.site_id IN (SELECT site_id FROM site_members WHERE user_id=?)'; w.args = [me.id]; }
+  if (q.site) { w.cond += ' AND d.site_id=?'; w.args = [...w.args, q.site]; }
   const selfOk = m.role === 'owner' ? 1 : 0;
   const rows = (await c.env.DB.prepare(`SELECT d.id, d.day, d.raw, d.tags, d.state, d.updated_at, s.name AS site, s.id AS siteId, a.name AS author,
       (SELECT COUNT(*) FROM photos p WHERE p.daily_id=d.id AND p.kind='photo') AS photo_count,
