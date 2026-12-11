@@ -67,10 +67,13 @@ def main():
         if "00-공통규칙.md" not in text:
             errors.append(f"{p.name}: 공통 규칙 참조 없음")
 
-    if len(files) != 8:
-        errors.append(f"기획 AI 지시서는 8개여야 함(현재 {len(files)})")
-
     reg = json.loads((ROOT / "agents" / "registry.json").read_text(encoding="utf-8"))
+    n_plan = sum(1 for r in reg["rows"] if r["분류"] == "기획 AI")
+    if len(files) != n_plan:
+        errors.append(f"기획 AI 지시서 수({len(files)})가 registry 기획 AI 수({n_plan})와 다름")
+    for r in reg["rows"]:
+        if r.get("수준") not in {"L0", "L1", "L2", "L3", "L4"}:
+            errors.append(f"registry {r['번호']}: 수준(L0~L4) 없음")
     for row in reg["rows"]:
         if row["분류"] == "기획 AI":
             path = ROOT / row.get("지시서", "")
