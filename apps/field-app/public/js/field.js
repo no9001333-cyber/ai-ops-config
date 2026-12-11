@@ -13,6 +13,7 @@ export async function viewField(site) {
 
   V.innerHTML = `
   ${sites.length > 1 ? `<div class="chips" id="sites">${sites.map((s) => `<button data-s="${esc(s.id)}" aria-pressed="${s.id === site.id}">${esc(s.name)}</button>`).join('')}</div>` : `<p class="sitename">${esc(site.name)}</p>`}
+  <div id="retBox"></div>
   <div id="todayBox" class="card today"><span class="meta">오늘 일보 불러오는 중…</span></div>
   <form id="f" class="write">
     <div class="dayline"><span id="dayTxt"></span> <button type="button" class="link" id="dayBtn">날짜 바꾸기</button><input type="date" id="day" hidden max="${today()}" min="${addDay(today(), -30)}"></div>
@@ -30,6 +31,8 @@ export async function viewField(site) {
     <p id="st" class="hint" role="status"></p>
   </form>`;
 
+  // 반려된 일보는 첫 화면 맨 위에(알림을 안 켜도 보이게)
+  api('GET', '/api/board').then((b) => { const r = (b.returned || []); if (r.length) $('#retBox').innerHTML = `<div class="card warn"><b>반려 ${r.length}건 — 눌러서 고쳐 주세요</b>${r.map((x) => `<a class="meta" style="display:block" href="#d-${esc(x.id)}">${esc(x.day.slice(5))} ${esc(x.site)}: ${esc(x.review_note || '')}</a>`).join('')}</div>`; }).catch(() => {});
   const raw = $('#raw'), cnt = $('#cnt');
   raw.value = draft.site === site.id ? draft.raw || '' : '';
   const save = () => store.set(draftKey, { site: site.id, day, raw: raw.value, tags: [...tags] });

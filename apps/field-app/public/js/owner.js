@@ -8,7 +8,7 @@ export async function viewOverview(focusId = '') {
   const all = ov.orgs;
   const nDec = all.reduce((a, o) => a + o.decisions.filter((d) => d.status !== 'hold').length, 0);
   const nSafe = all.reduce((a, o) => a + o.signals.filter((s) => s.tags.includes('안전')).length, 0);
-  const nDl = all.reduce((a, o) => a + o.deadlines.filter((d) => (dday(d.due) ?? 9) <= 1).length, 0);
+  const nDl = all.reduce((a, o) => a + (o.dueSoon ?? o.deadlines.filter((d) => (dday(d.due) ?? 9) <= 1).length), 0);
   const nMiss = all.reduce((a, o) => a + o.missing.length, 0);
   V.innerHTML = `
   <div class="read four"><div><b class="${nDec ? 'hot' : ''}">${nDec}</b><span>결정</span></div><div><b class="${nSafe ? 'hot' : ''}">${nSafe}</b><span>안전</span></div>

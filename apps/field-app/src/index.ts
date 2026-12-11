@@ -557,7 +557,9 @@ app.get('/api/dailies/:id', async (c) => {
   if (!d || (d.hidden && ROLE_RANK[m.role] < ROLE_RANK.admin)) throw new HttpError(404, '일보를 찾을 수 없습니다.');
   const acc = await siteAccess(c, d.site_id);
   if (!acc.canSee && d.author_id !== c.get('me').id) throw new HttpError(403, '볼 권한이 없습니다.');
-  return c.json({ ...dailyOut(d), canApprove: acc.canApprove, canEdit: d.author_id === c.get('me').id && d.state !== 'approved' });
+  // 고치기 전 원문(이력)은 관리자 이상에게 보인다(사고 원문을 '특이사항 없음'으로 바꿔도 남음)
+  const revisions = ROLE_RANK[m.role] >= ROLE_RANK.admin ? (await c.env.DB.prepare('SELECT raw, state, saved_at AS savedAt FROM daily_revisions WHERE daily_id=? ORDER BY saved_at DESC LIMIT 20').bind(d.id).all<any>()).results : [];
+  return c.json({ ...dailyOut(d), canApprove: acc.canApprove, canEdit: d.author_id === c.get('me').id && d.state !== 'approved', revisions });
 });
 
 app.patch('/api/dailies/:id', async (c) => {
@@ -816,6 +818,7 @@ app.get('/api/export/all.json', async (c) => {
     photos: await q('SELECT id, daily_id, visit_id, kind, mime, bytes, caption, author_id, created_at FROM photos WHERE org_id=?'),
     decisions: await q('SELECT * FROM decisions WHERE org_id=?'),
     deadlines: await q('SELECT * FROM deadlines WHERE org_id=?'),
+    revisions: await q('SELECT r.* FROM daily_revisions r JOIN dailies d ON d.id=r.daily_id WHERE d.org_id=? ORDER BY r.saved_at'),
     audit: await q('SELECT * FROM audit WHERE org_id=? ORDER BY id'),
   };
   await audit(c.env, m.orgId, c.get('me').id, 'export.all', '', `일보 ${out.dailies.length}건`);
@@ -836,8 +839,10 @@ const blobBytes = (v: any) => (v instanceof Uint8Array ? v : new Uint8Array(v));
 async function addPhoto(c: C, orgId: string, dailyId: string, mime: string, data: ArrayBuffer, kind: 'photo' | 'sign', caption = '', visitId: string | null = null) {
   if (!IMG_TYPES.includes(mime)) throw bad('사진 형식(JPG·PNG·WEBP)만 올릴 수 있습니다.');
   if (data.byteLength > PHOTO_MAX) throw bad('사진이 너무 큽니다(600KB까지). 앱에서 줄여 다시 올려 주세요.');
-  const n = await c.env.DB.prepare('SELECT COUNT(*) AS n FROM photos WHERE daily_id=?').bind(dailyId).first<any>();
-  if (n.n >= PHOTO_PER_DAILY) throw bad(`일보 하나에 사진은 ${PHOTO_PER_DAILY}장까지입니다.`);
+  // 서명은 사진 한도와 따로 센다(AS 하루 방문이 많아도 서명 때문에 막히지 않게)
+  const n = await c.env.DB.prepare('SELECT COUNT(*) AS n FROM photos WHERE daily_id=? AND kind=?').bind(dailyId, kind).first<any>();
+  const cap = kind === 'sign' ? 300 : PHOTO_PER_DAILY;
+  if (n.n >= cap) throw bad(kind === 'sign' ? '오늘 서명이 너무 많습니다. 관리자에게 알려 주세요.' : `일보 하나에 사진은 ${PHOTO_PER_DAILY}장까지입니다.`);
   if (caption && findSensitive(caption).length) throw new HttpError(422, '사진 설명에 넣을 수 없는 정보가 있습니다.');
   const id = newId('p_');
   await c.env.DB.prepare('INSERT INTO photos (id,org_id,daily_id,visit_id,kind,mime,data,bytes,caption,author_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
@@ -1033,12 +1038,14 @@ app.get('/api/overview', async (c) => {
     const decisions = decAll.slice(0, 20).map((d: any) => ({ ...d, detail: d.detail.slice(0, 160) }));
     const dlAll = (await c.env.DB.prepare(`SELECT id, due, title FROM deadlines WHERE org_id=? AND status='open' AND due<=? ORDER BY due`).bind(o.id, addDays(today, 7)).all<any>()).results;
     const overdue = dlAll.filter((d: any) => d.due < today);
-    const deadlines = [...overdue.slice(0, 10), ...dlAll.filter((d: any) => d.due >= today)].slice(0, 20); // 지난 마감이 먼저(잘리지 않게)
+    const upcoming = dlAll.filter((d: any) => d.due >= today);
+    const deadlines = [...overdue.slice(0, 10), ...upcoming.slice(0, 20)]; // 지난 마감 먼저 10 + 다가오는 20(내일 마감이 잘리지 않게)
+    const dueSoon = upcoming.filter((d: any) => d.due <= addDays(today, 1)).length;
     const pending = (await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies WHERE org_id=? AND state='pending' AND hidden=0`).bind(o.id).first<any>()).n;
     out.push({ id: o.id, name: o.name, role: o.role, canDecide: o.role === 'owner', sites: sites.length, wrote: wrote.size,
       missing: sites.filter((s: any) => !wrote.has(s.id)).map((s: any) => s.name), pending, signals, decisions, deadlines,
       decisionsTotal: decAll.length, deadlinesTotal: dlAll.length, overdue: overdue.length,
-      signalsTotal: signalsAll.length, quietPeople: quiet.slice(0, 30).map((q: any) => `${q.site} ${q.name}`), quietTotal: quiet.length });
+      signalsTotal: signalsAll.length, dueSoon, quietPeople: quiet.slice(0, 30).map((q: any) => `${q.site} ${q.name}`), quietTotal: quiet.length });
   }
   return c.json({ today, orgs: out });
 });

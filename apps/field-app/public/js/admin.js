@@ -33,6 +33,7 @@ async function adminMembers(ad) {
   $('#isites').addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; const on = b.getAttribute('aria-pressed') !== 'true'; b.setAttribute('aria-pressed', on); on ? picked.add(b.dataset.s) : picked.delete(b.dataset.s); });
   $('#inv').addEventListener('submit', async (e) => {
     e.preventDefault();
+    if ($('#ir').value === 'member' && !picked.size) { toast('직원은 일할 현장을 하나 이상 눌러 주세요.'); return; }
     try {
       const r = await api('POST', '/api/invites', { email: $('#ie').value, role: $('#ir').value, siteIds: [...picked] });
       $('#il').innerHTML = `<p class="ok">${r.mailed ? '초대 메일을 보냈습니다. ' : ''}아래 링크를 문자·카톡으로 보내세요. 링크를 열면 바로 들어옵니다(7일, 한 번만).</p><input readonly id="lk" value="${esc(r.link)}"><div class="btns"><button type="button" id="cp">링크 복사</button></div>`;

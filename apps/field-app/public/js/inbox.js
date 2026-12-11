@@ -3,17 +3,20 @@ import { $, esc, api, S, toast, isAdmin, renderNav, V } from './core.js';
 
 const REASONS = ['사진 필요', '인원 빠짐', '위치 불명확', '내일 계획 빠짐', '다시 확인'];
 
+let ALL = false; // 관리자는 기본 '내 현장'(배정이 없으면 서버가 전체를 줌), 한 번 눌러 전체
 export async function viewInbox() {
   V.innerHTML = '<p class="empty">불러오는 중…</p>';
-  const rows = await api('GET', '/api/inbox');
+  const rows = await api('GET', isAdmin() && !ALL ? '/api/inbox?mine=1' : '/api/inbox');
   S.badge = rows.length; renderNav('inbox');
   const plain = rows.filter((r) => !r.tags.length);
   V.innerHTML = `<div class="read"><div><b class="${rows.length ? 'hot' : ''}">${rows.length}</b><span>확인할 일보</span></div>
       <div><b class="${rows.some((r) => r.tags.includes('안전')) ? 'hot' : ''}">${rows.filter((r) => r.tags.includes('안전')).length}</b><span>안전 표시</span></div>
       <div><b>${rows.filter((r) => r.tags.includes('요청')).length}</b><span>요청·부족</span></div></div>
+    ${isAdmin() ? `<div class="chips"><button id="scope" aria-pressed="${ALL}">${ALL ? '회사 전체 보는 중 · 내 현장만' : '내 현장만 보는 중 · 회사 전체'}</button></div>` : ''}
     ${plain.length > 1 ? `<div class="btns"><button class="go big" id="bulk">표시 없는 ${plain.length}건 한꺼번에 승인</button></div>` : ''}
     <div id="list">${rows.map(card).join('') || '<p class="empty">확인할 일보가 없습니다. 수고하셨습니다.</p>'}</div>`;
 
+  $('#scope')?.addEventListener('click', () => { ALL = !ALL; viewInbox(); });
   $('#bulk')?.addEventListener('click', async (e) => {
     const b = e.target;
     if (b.dataset.sure !== '1') { b.dataset.sure = '1'; b.textContent = `정말 ${plain.length}건 승인`; return; }
