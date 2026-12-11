@@ -407,7 +407,7 @@ app.get('/api/dailies', async (c) => {
   if (q.from && isDay(q.from)) { where.push('d.day>=?'); args.push(q.from); }
   if (q.to && isDay(q.to)) { where.push('d.day<=?'); args.push(q.to); }
   if (q.mine === '1') { where.push('d.author_id=?'); args.push(me.id); }
-  if (q.hidden !== '1' || !admin) where.push('d.hidden=0'); // 숨긴 일보는 관리자만
+  if (q.hidden !== '1' || ROLE_RANK[m.role] < ROLE_RANK.admin) where.push('d.hidden=0'); // 숨긴 일보는 관리자만(열람자 제외)
   if (!admin) { // 직원: 배정 현장 + 본인 일보
     where.push(`(d.author_id=? OR d.site_id IN (SELECT site_id FROM site_members WHERE user_id=?))`);
     args.push(me.id, me.id);
@@ -680,6 +680,7 @@ app.post('/api/invites', async (c) => {
 // 기존 구성원에게 다시 로그인 링크(휴대폰 바꿈·로그아웃). 등급은 그대로.
 app.post('/api/members/:userId/login-link', async (c) => {
   const m = mem(c, 'admin');
+  if (c.get('scope')) throw new HttpError(403, '링크로 들어온 상태에서는 로그인 링크를 만들 수 없습니다.');
   const uid = c.req.param('userId');
   const t = await c.env.DB.prepare(`SELECT m.role, u.email FROM members m JOIN users u ON u.id=m.user_id WHERE m.org_id=? AND m.user_id=? AND m.status='active'`).bind(m.orgId, uid).first<any>();
   if (!t) throw new HttpError(404, '구성원을 찾을 수 없습니다.');

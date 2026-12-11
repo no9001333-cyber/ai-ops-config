@@ -257,3 +257,15 @@ describe('링크 로그인은 그 회사 하나로 묶인다(남의 계정 가�
     expect((await w.call('POST', '/api/push/subscribe', sub)).status).toBe(409);
   });
 });
+
+describe('링크 세션은 자기 로그인 링크로 묶임을 풀 수 없다', () => {
+  it('묶인 관리자가 자기 로그인 링크를 만들면 403', async () => {
+    const { owner } = await setup();
+    const r = await owner.call('POST', '/api/invites', { email: 'adm@co.kr', role: 'admin', siteIds: [] });
+    const token = new URL(r.data.link).searchParams.get('invite')!;
+    const adm = new Client('adm@co.kr');
+    await adm.call('POST', '/api/auth/link', { invite: token });
+    const me = (await adm.call('GET', '/api/me')).data;
+    expect((await adm.call('POST', `/api/members/${me.me.id}/login-link`)).status).toBe(403);
+  });
+});
