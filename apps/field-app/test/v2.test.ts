@@ -397,4 +397,20 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
     const r = (await adm.call('POST', '/api/review/bulk', { ids: [a] })).data;
     expect(r.approved).toBe(0);
   });
+  it('7회차: 이메일 없는 직원은 이름만으로 초대, 출입 비번·말로 나눈 주민번호는 막음, 안전 시험 문장 95% 이상', async () => {
+    const { owner, s1 } = await setup();
+    const r = await owner.call('POST', '/api/invites', { name: '김반장', title: '반장', role: 'member', siteIds: [s1] });
+    expect(r.status).toBe(200);
+    const token = new URL(r.data.link).searchParams.get('invite')!;
+    const w = new Client('x');
+    expect((await w.call('POST', '/api/auth/link', { invite: token })).status).toBe(200);
+    const me = (await w.call('GET', '/api/me')).data;
+    expect(me.me.name).toBe('김반장');
+    expect((await w.call('POST', '/api/dailies', { siteId: s1, raw: '공동현관 비번 #1234 열고 들어감' })).status).toBe(422);
+    expect(findSensitive('주민번호 뒷자리 1234567 앞 900101').length).toBe(1);
+    const fs = await import('node:fs');
+    const corpus: [string, boolean][] = JSON.parse(fs.readFileSync(new URL('./corpus/safety.json', import.meta.url), 'utf8'));
+    const ok = corpus.filter(([t, s]) => autoTags(t).includes('안전') === s).length;
+    expect(ok / corpus.length).toBeGreaterThan(0.95);
+  });
 });

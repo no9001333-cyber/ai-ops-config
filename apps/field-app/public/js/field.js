@@ -115,6 +115,7 @@ export async function viewField(site) {
         URL.revokeObjectURL(p.url);
       }
       photos = []; drawThumbs(); raw.value = ''; tags.clear(); onInput(); store.set(draftKey, {});
+      if (day !== today()) { day = today(); drawDay(); loadToday(); } // 지난 날 보완 뒤에는 오늘로 돌아옴
       $('#st').textContent = '';
       toast(phone ? '연결이 없어 휴대폰에 보관했습니다. 연결되면 저절로 보냅니다.' : '올렸습니다. 더 할 말이 있으면 또 올리면 이어 붙습니다.');
       loadToday();

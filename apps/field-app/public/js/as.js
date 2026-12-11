@@ -5,11 +5,14 @@ import { findSensitiveDetail, maskSensitive } from '../lib/rules.js';
 const RESULT = [['done', '완료'], ['revisit', '재방문'], ['quote', '견적']];
 const NOSIGN = ['부재', '고객 거부', '공용부', '전화로 확인'];
 
+// 일보 상세에서 '고쳐서 다시 올리기'를 누르면 그 날짜로 한 건 저장
+function fixDay() { const f = store.get(mine('draft'), {}); return f.day && f.day < today() && f.day >= addDay(today(), -30) ? f.day : today(); }
 export async function viewAS(site) {
   api('GET', '/api/board').then((b) => { const r = (b.returned || []); const el = document.getElementById('retBox'); if (r.length && el) el.innerHTML = `<div class="card warn"><b>반려 ${r.length}건 — 눌러서 고쳐 주세요</b>${r.map((x) => `<a class="meta" style="display:block" href="#d-${esc(x.id)}">${esc(x.day.slice(5))} ${esc(x.site)}: ${esc(x.review_note || '')}</a>`).join('')}</div>`; }).catch(() => {});
   const sites = writable();
   store.set(mine('site'), site.id);
   const key = mine('asDraft');
+  setTimeout(() => document.getElementById('toToday')?.addEventListener('click', () => { store.set(mine('draft'), {}); viewAS(site); }), 0);
   const d0 = store.get(key, {});
   const st = { result: 'done', noSign: '', arrived: nowHM(), photos: [], signed: false, ...(d0.site === site.id ? d0 : {}) };
   st.photos = [];
@@ -17,6 +20,7 @@ export async function viewAS(site) {
   V.innerHTML = `
   ${sites.length > 1 ? `<div class="chips" id="sites">${sites.map((s) => `<button data-s="${esc(s.id)}" aria-pressed="${s.id === site.id}">${esc(s.name)}</button>`).join('')}</div>` : `<p class="sitename">${esc(site.name)}</p>`}
   <div id="retBox"></div>
+  ${fixDay() !== today() ? `<p class="warn">${esc(fixDay())} 일보 보완 중입니다. 저장하면 그날로 들어갑니다. <button type="button" class="link" id="toToday">오늘로</button></p>` : ''}
   <div id="todayBox" class="card today"><span class="meta">오늘 방문 불러오는 중…</span></div>
   <form id="f" class="write">
     <label for="place">어디 (단지·동호수·고객)</label>
@@ -110,13 +114,14 @@ export async function viewAS(site) {
       return;
     }
     const payload = { siteId: site.id, place: place.value.trim(), body: body.value.trim(), result: st.result, revisitDay: st.result === 'revisit' ? $('#rev').value : '',
-      parts: $('#parts').value.trim(), signer: $('#signer').value.trim(), noSignReason: st.signed ? '' : st.noSign, sign: st.signed ? cv.toDataURL('image/png') : '', arrivedAt: st.arrived, clientId: uid() };
+      parts: $('#parts').value.trim(), signer: $('#signer').value.trim(), noSignReason: st.signed ? '' : st.noSign, sign: st.signed ? cv.toDataURL('image/png') : '', arrivedAt: st.arrived, clientId: uid(), day: fixDay() }; // 날짜는 누른 순간 기준(자정 넘어 전송돼도 그날로)
     const btn = $('#send'); btn.disabled = true; $('#msg').textContent = '저장하는 중…';
     try {
       const r = await sendOrKeep('visit', payload);
       let phone = r.saved === 'phone';
       for (const p of st.photos) { const x = await sendOrKeep('photo', { siteId: site.id, caption: payload.place, clientId: uid() }, { blob: p.blob }); phone ||= x.saved === 'phone'; }
       toast(phone ? '연결이 없어 휴대폰에 보관했습니다. 연결되면 저절로 보냅니다.' : `저장했습니다: ${payload.place}`);
+      if (payload.day !== today()) store.set(mine('draft'), {}); // 지난 날 보완은 한 건 하고 오늘로 돌아옴
       store.set(key, {}); Object.assign(st, { result: 'done', noSign: '', arrived: nowHM(), photos: [] });
       place.value = ''; body.value = ''; $('#parts').value = ''; $('#signer').value = ''; clearSign(); drawThumbs(); draw();
       $('#msg').textContent = ''; window.scrollTo(0, 0); loadToday();

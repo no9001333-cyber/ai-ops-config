@@ -101,6 +101,7 @@ async function loginAs(c: C, email: string, name: unknown, invite?: unknown, via
       c.env.DB.prepare(`INSERT INTO members (org_id,user_id,role,status,created_at) VALUES (?,?,?,'active',?)
         ON CONFLICT(org_id,user_id) DO UPDATE SET role=CASE WHEN members.role='owner' AND members.status='active' THEN 'owner' ELSE excluded.role END, status='active', removed_at=NULL`).bind(inv.org_id, user.id, inv.role, nowIso()),
       c.env.DB.prepare('UPDATE invites SET used_at=? WHERE token_hash=?').bind(nowIso(), inv.token_hash),
+      ...(inv.title ? [c.env.DB.prepare('UPDATE members SET title=? WHERE org_id=? AND user_id=?').bind(inv.title, inv.org_id, user.id)] : []),
       ...parseJson<string[]>(inv.site_ids, []).map((sid) =>
         c.env.DB.prepare('INSERT OR IGNORE INTO site_members (site_id,user_id,can_approve) VALUES (?,?,0)').bind(sid, user.id)),
     ]);
@@ -130,7 +131,7 @@ async function validInvite(c: C, token: unknown) {
 app.post('/api/auth/link', async (c) => {
   const b = await body(c);
   const inv = await validInvite(c, str(b.invite, 100, '링크'));
-  return loginAs(c, inv.email, b.name, b.invite, true);
+  return loginAs(c, inv.email, (typeof b.name === 'string' && b.name.trim()) ? b.name : inv.name, b.invite, true);
 });
 
 // 최초 소유자 들어오기: 서버 비밀값 SETUP_TOKEN 을 아는 사람만. 소유자가 휴대폰을 바꿨을 때 복구용으로도 쓴다.
@@ -688,7 +689,7 @@ app.get('/api/members', async (c) => {
   const m = mem(c, 'admin');
   const rows = (await c.env.DB.prepare(`SELECT u.id, u.name, u.email, m.role, m.status, m.title, m.created_at, m.removed_at FROM members m JOIN users u ON u.id=m.user_id WHERE m.org_id=? ORDER BY m.status, m.role DESC, u.name`)
     .bind(m.orgId).all<any>()).results;
-  const invites = (await c.env.DB.prepare(`SELECT email, role, expires_at FROM invites WHERE org_id=? AND used_at IS NULL AND expires_at>? ORDER BY expires_at DESC`)
+  const invites = (await c.env.DB.prepare(`SELECT email, name, role, expires_at FROM invites WHERE org_id=? AND used_at IS NULL AND expires_at>? ORDER BY expires_at DESC`)
     .bind(m.orgId, nowIso()).all<any>()).results;
   return c.json({ members: rows, invites });
 });
@@ -696,7 +697,13 @@ app.get('/api/members', async (c) => {
 app.post('/api/invites', async (c) => {
   const m = mem(c, 'admin');
   const b = await body(c);
-  const email = str(b.email, 200, '이메일').toLowerCase();
+  // 이메일이 없는 현장 직원(반장·협력·외국인)은 이름만으로 초대 → 링크를 카톡으로. 내부용 주소를 붙인다(화면에 안 보임).
+  const invName = str(b.name, 40, '이름', false);
+  const invTitle = str(b.title, 30, '직함', false);
+  if (findSensitive(invName, invTitle).length) throw new HttpError(422, '이름·직함에 넣을 수 없는 정보가 있습니다.');
+  const rawEmail = str(b.email, 200, '이메일', false).toLowerCase();
+  if (!rawEmail && !invName) throw bad('이름이나 이메일 중 하나는 적어 주세요.');
+  const email = rawEmail || `p-${randomToken(9).toLowerCase()}@link.local`;
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw bad('이메일 형식을 확인해 주세요.');
   const role = b.role as Role;
   if (!['owner', 'admin', 'member', 'viewer'].includes(role)) throw bad('등급을 골라 주세요.');
@@ -707,10 +714,10 @@ app.post('/api/invites', async (c) => {
     if (siteIds.some((s) => !ok.includes(s))) throw bad('현장을 확인해 주세요.');
   }
   const token = randomToken(24);
-  await c.env.DB.prepare('INSERT INTO invites (token_hash,org_id,email,role,site_ids,created_by,expires_at) VALUES (?,?,?,?,?,?,?)')
-    .bind(await sha256(token), m.orgId, email, role, JSON.stringify(siteIds), c.get('me').id, new Date(Date.now() + 7 * 864e5).toISOString()).run();
+  await c.env.DB.prepare('INSERT INTO invites (token_hash,org_id,email,role,site_ids,created_by,expires_at,name,title) VALUES (?,?,?,?,?,?,?,?,?)')
+    .bind(await sha256(token), m.orgId, email, role, JSON.stringify(siteIds), c.get('me').id, new Date(Date.now() + 7 * 864e5).toISOString(), invName, invTitle).run();
   const link = `${new URL(c.req.url).origin}/?invite=${token}`;
-  const mailed = await sendMail(c.env, email, `[${c.env.APP_NAME || '현장일보'}] ${m.orgName} 초대`,
+  const mailed = rawEmail && await sendMail(c.env, email, `[${c.env.APP_NAME || '현장일보'}] ${m.orgName} 초대`,
     `${m.orgName}에서 현장 업무 앱에 초대했습니다.\n아래 링크를 휴대폰에서 열면 바로 들어옵니다(7일 안, 한 번만).\n${link}`);
   await audit(c.env, m.orgId, c.get('me').id, 'invite.create', email, role);
   return c.json({ ok: true, link, mailed });
@@ -914,6 +921,7 @@ app.post('/api/visits', async (c) => {
   const revisitDay = str(b.revisitDay, 10, '재방문 날짜', false);
   if (revisitDay && !isDay(revisitDay)) throw bad('재방문 날짜를 확인해 주세요.');
   if (result === 'revisit' && !revisitDay) throw bad('재방문 날짜를 골라 주세요.');
+  if (revisitDay && revisitDay < kstDay()) throw bad('재방문 날짜는 오늘 이후로 골라 주세요.');
   const parts = str(b.parts, 200, '부품', false);
   const signer = str(b.signer, 30, '확인자', false);
   const noSign = str(b.noSignReason, 60, '서명 못 받은 이유', false);
@@ -928,7 +936,7 @@ app.post('/api/visits', async (c) => {
     for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
     signBytes = u.buffer;
   }
-  const day = kstDay();
+  const day = typeof b.day === 'string' && isDay(b.day) ? b.day : kstDay(); // 어제 밤 방문·지난 날 반려 보완은 그 날짜로(30일 안)
   const arrivedAt = typeof b.arrivedAt === 'string' && /^\d{2}:\d{2}$/.test(b.arrivedAt) ? b.arrivedAt : kstTime();
   const line = [`${place}`, `결과 ${RESULT_KO[result]}${result === 'revisit' ? ` ${revisitDay}` : ''}`, text, parts && `부품 ${parts}`,
     sign ? `확인 ${signer || '고객'}(서명)` : `서명 없음(${noSign})`].filter(Boolean).join(' / ');
