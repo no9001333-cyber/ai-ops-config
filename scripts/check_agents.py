@@ -5,6 +5,7 @@
 - 도구 상한: 외부 발송 도구 금지, 읽기 전용 에이전트는 쓰기 도구 금지
 - 금지어 검사(rules/금지어.txt + .local)
 실패가 있으면 종료 코드 1."""
+import datetime
 import json
 import pathlib
 import re
@@ -76,8 +77,28 @@ def main():
             if not row.get("지시서") or not path.exists():
                 errors.append(f"registry {row['번호']}: 지시서 경로 없음/틀림")
 
+    # 법규 기준집
+    lj = json.loads((ROOT / "rules" / "법규기준집.json").read_text(encoding="utf-8"))
+    for x in lj["laws"]:
+        for key in ("법령", "링크명", "시행", "번호", "소관", "조문"):
+            if not x.get(key):
+                errors.append(f"법규기준집 {x.get('법령')}: '{key}' 없음")
+    age = (datetime.date.today() - datetime.date.fromisoformat(lj["조회일"])).days
+    if age > 35:
+        print(f"경고: 법규 기준집 조회일이 {age}일 지났습니다. 원문 재확인 필요")
+    md = (ROOT / "rules" / "법규기준집.md").read_text(encoding="utf-8")
+    for x in lj["laws"]:
+        if x["시행"] not in md or x["법령"] not in md:
+            errors.append(f"법규기준집.md가 JSON과 다름: {x['법령']} (make_law_index.py 다시 실행)")
+    if not (ROOT / "rules" / "에이전트_운영규범.md").exists():
+        errors.append("rules/에이전트_운영규범.md 없음")
+    common = (DIR / "00-공통규칙.md").read_text(encoding="utf-8")
+    for ref in ("에이전트_운영규범.md", "법규기준집.md"):
+        if ref not in common:
+            errors.append(f"공통 규칙에 {ref} 참조 없음")
+
     words = load_words()
-    scan = list(DIR.glob("*.md")) + list((ROOT / "templates").glob("*.md"))
+    scan = list(DIR.glob("*.md")) + list((ROOT / "templates").glob("*.md")) + list((ROOT / "rules").glob("*.md"))
     for p in scan:
         errors += [f"금지어 {h}" for h in check(p, words)]
 

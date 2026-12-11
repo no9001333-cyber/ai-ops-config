@@ -11,12 +11,14 @@
 
 ## 구조
 - `agents/registry.json` — 기능 에이전트 29개(번호·분류·가동 시점·상태)
-- `agents/planning/` — 기획 AI 지시서(00-공통규칙 + ①~⑤ + ㉚ 자료 정리, Claude Code 에이전트 형식)
+- `agents/planning/` — 기획 AI 지시서(00-공통규칙 + ①~⑤ + ㉚ 자료 정리, 에이전트 파일 형식: name·description·tools·model)
 - `tools/ledger/` — 사업별 자료 장부 도구(ledger.py, 쓰는 법). 장부 데이터(ledger.json)는 작업 폴더에만 두고 올리지 않음
 - `agents/<번호>-<이름>.md` — 운영 AI ⑥~㉙ 지시서(작성 예정)
 - `templates/` — Go/Stop 카드, 신호 대장, 프로젝트 정의서 양식
 - `scripts/check_agents.py` — 지시서 점검(머리말·필수 칸·도구 상한·금지어), `scripts/check_text.py` — 출력물 금지어 검사, `scripts/install_planning_agents.sh` — 점검 후 에이전트 폴더로 복사
-- `rules/` — 권한·전결·위임·메일 분류 규칙
+- `rules/에이전트_운영규범.md` — 모든 에이전트 공통 상위 규범(법규·권한 3단·승인·정확성·개인정보·AI 표시·기록·정지)
+- `rules/법규기준집.json`·`.md` — 17개 법령 현행 시행일·자주 쓰는 조문 색인(국가법령정보센터 원문 기준, `scripts/make_law_index.py`로 생성)
+- `rules/` — 그 밖의 권한·전결·위임·메일 분류 규칙
 - `procedures/` — 비상 대응 등 절차
 - `CHANGELOG.md` — 변경 한 줄 기록
 
