@@ -101,3 +101,4 @@ button.big{min-height:60px;font-size:19px;width:100%}
 .card.note{border-left:6px solid var(--green)}
 .sig b{margin-right:6px}
 .kbd{opacity:.85}
+a.btn{display:inline-flex;align-items:center;min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--line);font-weight:700;text-decoration:none;color:inherit}a.btn.main{background:var(--dark);color:#fff;border-color:var(--dark)}

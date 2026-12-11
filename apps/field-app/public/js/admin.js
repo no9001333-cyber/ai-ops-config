@@ -36,7 +36,7 @@ async function adminMembers(ad) {
   <table><thead><tr><th>이름</th><th style="white-space:nowrap">등급</th><th></th></tr></thead><tbody>${members.map((m) => `<tr data-u="${esc(m.id)}"><td>${esc(m.name)}<div class="meta">${m.email.endsWith("@link.local") ? "링크로 가입" : esc(m.email)}${m.status === 'removed' ? ' · 회수됨' : ''}</div></td>
     <td style="white-space:nowrap">${m.status === 'active' && m.id !== S.me.id && roles.includes(m.role) ? `<select data-role aria-label="등급">${roles.map((r) => `<option value="${r}" ${r === m.role ? 'selected' : ''}>${ROLE[r]}</option>`).join('')}</select>` : ROLE[m.role]}</td>
     <td><div style="display:flex;flex-direction:column;gap:4px;align-items:flex-end">${m.status === 'active' && (m.id === S.me.id || roles.includes(m.role)) ? '<button class="small" data-ln style="white-space:nowrap">링크</button> ' : ''}${m.status === 'active' && m.id !== S.me.id && roles.includes(m.role) ? '<button class="small" data-lo style="white-space:nowrap">로그인 끊기</button><button class="small stop" data-rm>빼기</button>' : ''}</div></td></tr>`).join('')}</tbody></table>
-  ${invites.length ? `<h3>사용 전 초대</h3>${invites.map((i) => `<div class="meta" data-k="${esc(i.k)}" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">${esc(i.name || (i.email.endsWith("@link.local") ? "링크" : i.email))} · ${ROLE[i.role]} · ${esc(i.expires_at.slice(0, 10))}까지 <button class="small" data-rn>새 링크</button><button class="small stop" data-cx>취소</button></div>`).join('')}` : ''}`;
+  ${invites.length ? `<h3>사용 전 초대</h3>${invites.map((i) => `<div class="meta" data-k="${esc(i.k)}" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">${esc(i.name || (i.email.endsWith("@link.local") ? "링크" : i.email))} · ${ROLE[i.role]} · ${i.used_at ? '들어옴(하루 안 다시 누르기 가능)' : esc(i.expires_at.slice(0, 10)) + '까지'} <button class="small" data-rn>새 링크</button><button class="small stop" data-cx>취소</button></div>`).join('')}` : ''}`;
   ad.querySelectorAll('[data-k] button').forEach((b) => b.addEventListener('click', async () => {
     const row = b.closest('[data-k]');
     try {
@@ -64,7 +64,7 @@ async function adminMembers(ad) {
     }
     try {
       const r = await api('POST', '/api/invites', { email: $('#ie').value, name: $('#in').value, title: $('#it').value, role: $('#ir').value, siteIds: [...picked] });
-      $('#il').innerHTML = `<p class="ok">${r.mailed ? '초대 메일을 보냈습니다. ' : ''}아래 링크를 문자·카톡으로 보내세요. 링크를 열면 바로 들어옵니다(7일, 한 번만).</p><p class="meta">보낼 글 예: "${esc($('#in').value || '')}님, 현장일보 앱 링크입니다. 눌러서 들어오신 뒤 마이크 누르고 오늘 한 일 말하고 '올리기' 한 번이면 끝입니다."</p><input readonly id="lk" value="${esc(r.link)}"><div class="btns"><button type="button" class="main" id="shr">카톡·문자로 보내기</button><button type="button" id="cp">링크 복사</button></div>`;
+      $('#il').innerHTML = `<p class="ok">${r.mailed ? '초대 메일을 보냈습니다. ' : ''}아래 링크를 문자·카톡으로 보내세요. 링크를 열면 바로 들어옵니다(7일 안, 처음 연 뒤 하루 동안 3번까지 — 카톡에서 열고 사파리·홈 화면에서 다시 눌러도 됨).</p><p class="meta">보낼 글 예: "${esc($('#in').value || '')}님, 현장일보 앱 링크입니다. 눌러서 들어오신 뒤 마이크 누르고 오늘 한 일 말하고 '올리기' 한 번이면 끝입니다."</p><input readonly id="lk" value="${esc(r.link)}"><div class="btns"><button type="button" class="main" id="shr">카톡·문자로 보내기</button><button type="button" id="cp">링크 복사</button></div>`;
       $('#shr').addEventListener('click', () => share(r.link, $('#in').value));
       $('#cp').addEventListener('click', async () => { try { await navigator.clipboard.writeText(r.link); toast('복사했습니다.'); } catch { $('#lk').select(); } });
     } catch (er) { $('#il').innerHTML = `<p class="warn">${esc(er.message)}</p>`; }

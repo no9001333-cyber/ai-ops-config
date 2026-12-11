@@ -8,9 +8,12 @@ export function viewLogin() {
   const setup = q.get('setup');
   const done = async () => { store.set('invite', ''); history.replaceState(null, '', '/' + location.hash); await loadMe(); route(); flushOutbox(); };
   if (invite && !q.get('code')) {
-    V.innerHTML = `<div class="login card"><h2>들어가기</h2><p class="meta">회사에서 보낸 링크입니다. 한 번 들어오면 이 휴대폰에서는 계속 로그인되어 있습니다.</p>
-      <form id="lf"><label for="ln">이름 (처음 한 번)</label><input id="ln" autocomplete="name" placeholder="예: 홍길동" maxlength="40">
+    const kakao = /KAKAOTALK/i.test(navigator.userAgent);
+    V.innerHTML = `${kakao ? `<div class="login card note"><b>카톡 안에서 열렸습니다</b><p class="meta">아래 버튼으로 휴대폰 기본 브라우저(사파리·크롬)에서 열어야 다음에도 바로 들어옵니다.</p><div class="btns"><a class="main btn" href="kakaotalk://web/openExternal?url=${encodeURIComponent(location.href)}">브라우저로 열기</a></div></div>` : ''}
+      <div class="login card"><h2>들어가기</h2><p class="meta" id="lw">회사에서 보낸 링크입니다. 한 번 들어오면 이 휴대폰에서는 계속 로그인되어 있습니다.</p>
+      <form id="lf"><div id="lnb"><label for="ln">이름</label><input id="ln" autocomplete="name" placeholder="예: 홍길동" maxlength="40"></div>
       <div class="btns"><button class="main">들어가기</button></div></form><p id="msg" class="hint"></p></div>`;
+    api('POST', '/api/auth/link/peek', { invite }).then((p) => { if (p.name) { $('#lnb').hidden = true; $('#lw').textContent = `${p.org} · ${p.name}님 자리입니다. [들어가기]만 누르세요.`; } else $('#lw').textContent = `${p.org}에서 보낸 링크입니다. 이름을 적고 들어가세요.`; }).catch(() => {});
     $('#lf').addEventListener('submit', async (e) => {
       e.preventDefault(); $('#msg').textContent = '확인 중…';
       try { await api('POST', '/api/auth/link', { invite, name: $('#ln').value }); await done(); }
@@ -29,7 +32,8 @@ export function viewLogin() {
     });
     return;
   }
-  V.innerHTML = `<div class="login card">
+  const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  V.innerHTML = `${standalone ? '<div class="login card note"><b>홈 화면 앱을 처음 여셨습니다</b><p class="meta">사파리(브라우저)에서 이 앱을 열고 <b>내 정보 → 코드 받기</b>를 누른 뒤, 아래 [코드로 들어오기] 칸에 넣으세요. 한 번만 하면 됩니다.</p></div>' : ''}<div class="login card">
     <h2>로그인</h2><p class="meta">${invite ? '초대받은 이메일을 넣으면 코드를 보내 드립니다.' : '회사 이메일을 넣으면 로그인 코드를 보내 드립니다.'} 비밀번호는 없습니다.</p>
     <form id="f1"><label for="em">이메일</label><input id="em" type="email" autocomplete="email" inputmode="email" required value="${esc(q.get('email') || store.get('email', ''))}">
     <div class="btns"><button class="main" id="b1">코드 받기</button></div></form>

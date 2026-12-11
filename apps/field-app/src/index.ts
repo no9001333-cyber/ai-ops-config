@@ -123,10 +123,20 @@ async function loginAs(c: C, email: string, name: unknown, invite?: unknown, via
 
 async function validInvite(c: C, token: unknown) {
   const inv = await c.env.DB.prepare('SELECT * FROM invites WHERE token_hash=?').bind(await sha256(String(token))).first<any>();
-  const reusable = inv && inv.used_at && (inv.uses ?? 1) < 3 && Date.now() - Date.parse(inv.used_at) < 864e5;
+  // 다시 쓰기는 현장 배정이 있는 직원·열람자 초대만(관리자 초대·재로그인 링크는 한 번)
+  const reusable = inv && inv.used_at && ['member', 'viewer'].includes(inv.role) && inv.site_ids && inv.site_ids !== '[]' && (inv.uses ?? 1) < 3 && Date.now() - Date.parse(inv.used_at) < 864e5;
   if (!inv || (inv.used_at && !reusable) || Date.parse(inv.expires_at) < Date.now()) throw bad('링크가 만료되었거나 이미 쓰였습니다. 관리자에게 새 링크를 받아 주세요.');
   return inv;
 }
+
+// 링크를 쓰지 않고 누구 자리인지만 보여 준다(이름을 두 번 묻지 않게)
+app.post('/api/auth/link/peek', async (c) => {
+  const b = await body(c);
+  const inv = await validInvite(c, str(b.invite, 100, '링크'));
+  const o = await c.env.DB.prepare('SELECT name FROM orgs WHERE id=?').bind(inv.org_id).first<any>();
+  const u = await c.env.DB.prepare('SELECT name FROM users WHERE email=?').bind(inv.email).first<any>();
+  return c.json({ org: o?.name || '', name: inv.name || u?.name || '' });
+});
 
 app.post('/api/auth/handoff/redeem', async (c) => {
   const b = await body(c);
@@ -167,7 +177,7 @@ app.post('/api/auth/setup', async (c) => {
 // ───────── 세션·권한 확인(매 요청마다 구성원 상태를 다시 본다 → 회수 즉시 반영) ─────────
 app.use('/api/*', async (c, next) => {
   const p = new URL(c.req.url).pathname;
-  if (['/api/auth/request', '/api/auth/verify', '/api/auth/link', '/api/auth/handoff/redeem', '/api/auth/setup', '/api/health'].includes(p)) return next();
+  if (['/api/auth/request', '/api/auth/verify', '/api/auth/link', '/api/auth/link/peek', '/api/auth/handoff/redeem', '/api/auth/setup', '/api/health'].includes(p)) return next();
   const sid = getCookie(c, COOKIE);
   if (!sid) throw new HttpError(401, '로그인이 필요합니다.');
   const s = await c.env.DB.prepare(`SELECT s.id_hash, s.org_id, s.scope_org, s.expires_at, u.id, u.email, u.name FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id_hash=?`)
@@ -737,8 +747,8 @@ app.get('/api/members', async (c) => {
   const m = mem(c, 'admin');
   const rows = (await c.env.DB.prepare(`SELECT u.id, u.name, u.email, m.role, m.status, m.title, m.created_at, m.removed_at FROM members m JOIN users u ON u.id=m.user_id WHERE m.org_id=? ORDER BY m.status, m.role DESC, u.name`)
     .bind(m.orgId).all<any>()).results;
-  const invites = (await c.env.DB.prepare(`SELECT substr(token_hash,1,16) AS k, email, name, role, expires_at FROM invites WHERE org_id=? AND used_at IS NULL AND expires_at>? ORDER BY expires_at DESC`)
-    .bind(m.orgId, nowIso()).all<any>()).results;
+  const invites = (await c.env.DB.prepare(`SELECT substr(token_hash,1,16) AS k, email, name, role, expires_at, used_at FROM invites WHERE org_id=? AND expires_at>? AND (used_at IS NULL OR (role IN ('member','viewer') AND site_ids<>'[]' AND uses<3 AND used_at>?)) ORDER BY expires_at DESC`)
+    .bind(m.orgId, nowIso(), new Date(Date.now() - 864e5).toISOString()).all<any>()).results;
   return c.json({ members: rows, invites });
 });
 
@@ -776,7 +786,7 @@ app.post('/api/invites/:k/:act', async (c) => {
   const m = mem(c, 'admin');
   const act = c.req.param('act');
   if (!['renew', 'cancel'].includes(act)) throw new HttpError(404, '없는 기능입니다.');
-  const inv = await c.env.DB.prepare(`SELECT * FROM invites WHERE org_id=? AND substr(token_hash,1,16)=? AND used_at IS NULL`).bind(m.orgId, c.req.param('k')).first<any>();
+  const inv = await c.env.DB.prepare(`SELECT * FROM invites WHERE org_id=? AND substr(token_hash,1,16)=?`).bind(m.orgId, c.req.param('k')).first<any>();
   if (!inv) throw new HttpError(404, '초대를 찾을 수 없습니다(이미 쓰였거나 취소됨).');
   if ((inv.role === 'admin' || inv.role === 'owner') && m.role !== 'owner') throw new HttpError(403, '관리자·소유자 초대는 소유자만 바꿀 수 있습니다.');
   await c.env.DB.prepare('DELETE FROM invites WHERE token_hash=?').bind(inv.token_hash).run();
@@ -1113,9 +1123,12 @@ app.get('/api/overview', async (c) => {
         JOIN members mm ON mm.org_id=s.org_id AND mm.user_id=sm.user_id AND mm.status='active' AND mm.role='member'
       WHERE s.org_id=? AND s.state='active' AND NOT EXISTS (SELECT 1 FROM dailies d WHERE d.org_id=s.org_id AND d.author_id=sm.user_id AND d.day=? AND d.hidden=0)
       GROUP BY u.id ORDER BY site, u.name`).bind(o.id, today).all<any>()).results;
+    // 순서: 늦게 올린 사고(놓치기 쉬움) → 오늘 사고 → 나머지 신호
+    const lateIds = new Set(late.map((x: any) => x.id));
+    const rank = (x: any) => (x.tags.includes('안전') ? 2 : 0) + (lateIds.has(x.id) ? 1 : 0);
     const signalsAll = [...got, ...late].filter((g: any) => g.tags).map((g: any) => ({ id: g.id, site: g.site, tags: String(g.tags).split(',').filter(Boolean), preview: (() => { const ls = g.raw.split('\n'); const hot = ls.filter((l: string) => autoTags(l).includes('안전')); return (hot.length ? hot.slice(-2) : ls.slice(-2)).join(' / '); })().replace(/\[\d{2}:\d{2}\]\s*/g, '').slice(-160) }))
-      .sort((a: any, b: any) => (b.tags.includes('안전') ? 1 : 0) - (a.tags.includes('안전') ? 1 : 0));
-    const signals = signalsAll.slice(0, 30);
+      .sort((a: any, b: any) => rank(b) - rank(a));
+    const signals = signalsAll.slice(0, 60);
     const decAll = (await c.env.DB.prepare(`SELECT id, title, due, detail, status FROM decisions WHERE org_id=? AND status IN ('pending','hold') ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, CASE WHEN due='' THEN 1 ELSE 0 END, due, created_at`).bind(o.id).all<any>()).results;
     const decisions = decAll.slice(0, 20).map((d: any) => ({ ...d, detail: d.detail.slice(0, 160) }));
     // 오늘 결정된 안건(누가 무엇으로) — 다른 소유자가 바꾼 결정도 사라지지 않고 하루 동안 보임

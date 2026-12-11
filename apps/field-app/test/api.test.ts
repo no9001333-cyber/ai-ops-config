@@ -91,9 +91,7 @@ describe('회사와 권한', () => {
     const req = await wrong.call('POST', '/api/auth/request', { email: wrong.email });
     expect((await wrong.call('POST', '/api/auth/verify', { email: wrong.email, code: req.data.devCode, invite: token })).status).toBe(400);
     await new Client('w@co.kr').login(token);
-    // 카톡 안 브라우저 → 사파리 → 홈 화면 앱: 첫 사용 뒤 24시간 안 3번까지
-    await new Client('w@co.kr').login(token);
-    await new Client('w@co.kr').login(token);
+    // 현장 배정 없는 초대는 한 번만(다시 쓰기는 배정된 직원·열람자만)
     const again = new Client('w@co.kr');
     const req2 = await again.call('POST', '/api/auth/request', { email: again.email });
     expect((await again.call('POST', '/api/auth/verify', { email: again.email, code: req2.data.devCode, invite: token })).status).toBe(400);

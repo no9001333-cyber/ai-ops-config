@@ -407,7 +407,7 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
     const me = (await w.call('GET', '/api/me')).data;
     expect(me.me.name).toBe('김반장');
     expect((await w.call('POST', '/api/dailies', { siteId: s1, raw: '공동현관 비번 #1234 열고 들어감' })).status).toBe(422);
-    expect(findSensitive('주민번호 뒷자리 1234567 앞 900101').length).toBe(1);
+    expect(findSensitive('주민번호 뒷자리 1234567 앞 900101').length).toBeGreaterThan(0);
     const fs = await import('node:fs');
     const corpus: [string, boolean][] = JSON.parse(fs.readFileSync(new URL('./corpus/safety.json', import.meta.url), 'utf8'));
     const ok = corpus.filter(([t, s]) => autoTags(t).includes('안전') === s).length;
@@ -427,7 +427,7 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
     await owner.call('POST', '/api/invites', { name: '잘못', role: 'member', siteIds: [s1] });
     const k2 = (await owner.call('GET', '/api/members')).data.invites[0].k;
     expect((await owner.call('POST', `/api/invites/${k2}/cancel`)).status).toBe(200);
-    expect((await owner.call('GET', '/api/members')).data.invites.length).toBe(0);
+    expect((await owner.call('GET', '/api/members')).data.invites.filter((i: any) => !i.used_at).length).toBe(0);
     await w.call('POST', '/api/dailies', { siteId: s1, day: addDays(TODAY, -1), raw: '어제 3층에서 작업자 추락 병원 이송' });
     const ov = (await owner.call('GET', '/api/overview')).data.orgs[0];
     expect(ov.signals.some((x: any) => x.tags.includes('안전'))).toBe(true);
@@ -475,5 +475,20 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
     const orgs = (await boss2.call('GET', '/api/me')).data.orgs;
     const a = orgs.find((o: any) => o.name === 'A사');
     if (a) expect((await boss2.call('POST', '/api/me/org', { orgId: a.id })).status).toBe(403); // A사로는 못 돌아감
+  });
+  it('11회차: 관리자 초대는 한 번만, 직원 초대는 하루 3번, 링크 미리보기는 이름을 알려 줌, 출입 번호 새 변형 막음', async () => {
+    const { owner, s1 } = await setup();
+    const ra = await owner.call('POST', '/api/invites', { email: 'adm@co.kr', role: 'admin' });
+    const ta = new URL(ra.data.link).searchParams.get('invite')!;
+    expect((await new Client('x').call('POST', '/api/auth/link', { invite: ta })).status).toBe(200);
+    expect((await new Client('y').call('POST', '/api/auth/link', { invite: ta })).status).toBe(400);
+    const rm = await owner.call('POST', '/api/invites', { name: '박반장', role: 'member', siteIds: [s1] });
+    const tm = new URL(rm.data.link).searchParams.get('invite')!;
+    expect((await new Client('p').call('POST', '/api/auth/link/peek', { invite: tm })).data.name).toBe('박반장');
+    expect((await new Client('p').call('POST', '/api/auth/link', { invite: tm })).status).toBe(200);
+    expect((await owner.call('GET', '/api/members')).data.invites.some((i: any) => i.name === '박반장' && i.used_at)).toBe(true);
+    for (const t of ['현관 열쇠 번호 4747', '현관 비번 바뀌었다고 함 9876 으로', '880315 하고 1234567', '뒷자리 5123456 앞 950101', '운전면허 서울 23-456789-01'])
+      expect(findSensitive(t).length, t).toBeGreaterThan(0);
+    for (const t of ['공동현관 호출 1203 눌러 들어감', '출입 번호 1203호', '견적 3500으로 조정']) expect(findSensitive(t), t).toEqual([]);
   });
 });
