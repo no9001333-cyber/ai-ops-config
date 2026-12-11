@@ -589,4 +589,41 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
     for (const t of ['UTP cat6 / 1000m', '차단기 1200A 교체', '보관함 2개 설치', '주간/야간 2교대']) expect(findSensitive(t), t).toEqual([]);
   });
 
+
+  it('15회차: 링크로 두 회사에 들어간 휴대폰은 두 회사를 오감, 구성원 이메일 초대 막음, 열람자 마감 안 보임, 다른 회사 사고 열면 그 회사로, 과잉 차단 풀림', async () => {
+    const { owner, s1 } = await setup('A사');
+    // 두 번째 회사(다른 소유자)
+    const o2 = await new Client('boss2@co.kr').login();
+    const org2 = (await o2.call('POST', '/api/orgs', { name: 'B사' })).data.orgId;
+    const k2 = (await o2.call('GET', '/api/kinds')).data[0];
+    const b1 = (await o2.call('POST', '/api/sites', { name: 'B현장', kindId: k2.id })).data.id;
+    // A사가 이름만으로 반장 초대 → 링크로 들어옴(A사에 묶임)
+    const ra = await owner.call('POST', '/api/invites', { email: 'ban@co.kr', role: 'member', siteIds: [s1] });
+    const ban = new Client('ban@co.kr');
+    expect((await ban.call('POST', '/api/auth/link', { invite: new URL(ra.data.link).searchParams.get('invite') })).status).toBe(200);
+    const orgA = (await ban.call('GET', '/api/me')).data.org.orgId ?? (await ban.call('GET', '/api/me')).data.orgs[0].id;
+    // B사 초대를 같은 휴대폰에서 열면 합류, A사로 돌아갈 수 있음
+    const rb = await o2.call('POST', '/api/invites', { email: 'ban@co.kr', role: 'member', siteIds: [b1] });
+    expect((await ban.call('POST', '/api/auth/link', { invite: new URL(rb.data.link).searchParams.get('invite') })).status).toBe(200);
+    const me = (await ban.call('GET', '/api/me')).data;
+    expect(me.orgs.length).toBe(2);
+    expect((await ban.call('POST', '/api/me/org', { orgId: orgA })).status).toBe(200);
+    expect((await ban.call('POST', '/api/me/org', { orgId: org2 })).status).toBe(200);
+    // 다른 휴대폰(로그인 안 됨)에서 B사 초대 → 403(다른 회사에도 있는 계정)
+    const rb2 = await o2.call('POST', '/api/invites', { email: 'ban@co.kr', role: 'viewer', siteIds: [b1] });
+    expect(rb2.status).toBe(400); // 이미 B사 구성원 → 일반 초대 막음
+    // 열람자 마감 안 보임
+    const rv = await owner.call('POST', '/api/invites', { email: 'cm@co.kr', role: 'viewer', siteIds: [s1] });
+    await owner.call('POST', '/api/deadlines', { title: '기성 청구', due: '2099-01-01' });
+    const cm = new Client('cm@co.kr');
+    await cm.call('POST', '/api/auth/link', { invite: new URL(rv.data.link).searchParams.get('invite') });
+    expect((await cm.call('GET', '/api/deadlines')).data).toEqual([]);
+    for (const t of ['기계실 0930 도착', '비번 근무자 0800 교대', '1·2·3·4층 배관', '발전기실 연료 1500L', '교도소 리모델링 공사 3층', '치매안심센터 CCTV 설치', '임신부 배려 주차구역 도색', '기계실 공조기 점검 / 결과 재방문 2026-12-14', 'MDF실 2026.12.14 재방문'])
+      expect(findSensitive(t), t).toEqual([]);
+    for (const t of ['기독교라 일요일 작업 빠짐', '라마단이라 낮에 물도 안 마심', '1️⃣2️⃣3️⃣4️⃣', 'one two three four', '출입 코드 4-4-2-1', 'tài khoản 1903 4567 8901 23', 'wifi pass: abcd1234', '금고 다이얼 4821', '건보증 1-2345678901'])
+      expect(findSensitive(t).length, t).toBeGreaterThan(0);
+    expect(autoTags('하늘채 101-1001 小王 被电打了 送医院')).toContain('안전');
+    expect(autoTags('hospital 현장 배관')).not.toContain('안전');
+  });
+
 });

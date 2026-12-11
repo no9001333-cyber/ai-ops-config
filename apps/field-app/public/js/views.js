@@ -21,7 +21,8 @@ export async function viewList() {
 }
 
 export async function viewDaily(id) {
-  const d = await api('GET', '/api/dailies/' + id);
+  let d = await api('GET', '/api/dailies/' + id);
+  if (d.moved) { await loadMe(); toast('그 회사로 옮겨 보여 드립니다.'); d = await api('GET', '/api/dailies/' + id); }
   const items = Object.entries(d.summary);
   V.innerHTML = `<p class="noprint"><a href="#list">← 일보 목록</a></p>
   <div class="card">
