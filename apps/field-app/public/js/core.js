@@ -1,0 +1,218 @@
+// 앱 뼈대: 로그인·화면 전환·서버 호출·휴대폰 보관함. 역할별 화면은 필요할 때만 불러온다(현장 직원은 현장 화면만 받는다).
+export const $ = (s, r = document) => r.querySelector(s);
+export const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pad = (n) => String(n).padStart(2, '0');
+export const today = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+export const addDay = (day, n) => { const [y, m, d] = day.split('-').map(Number); return today(new Date(y, m - 1, d + n)); };
+export const nowHM = () => { const d = new Date(); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+export const dday = (s) => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s || ''); if (!m) return null; const t = new Date(+m[1], m[2] - 1, +m[3]); const n = new Date(); n.setHours(0, 0, 0, 0); return Math.round((t - n) / 864e5); };
+export const ddLabel = (x) => x === null ? '미정' : x < 0 ? '지남' : x === 0 ? '오늘' : 'D-' + x;
+export const ROLE = { owner: '소유자', admin: '관리자', member: '직원', viewer: '열람자' };
+export const STATE = { pending: '확인 대기', approved: '승인', returned: '반려' };
+export const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
+export const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  del(k) { try { localStorage.removeItem(k); } catch {} },
+};
+/** 사람마다 따로 보관(같은 휴대폰을 다른 사람이 써도 섞이지 않게) */
+export const mine = (k) => `${k}:${S.me?.id || 'x'}`;
+
+let toastT;
+export function toast(msg) { const t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => (t.hidden = true), 3500); }
+
+export class ApiError extends Error { constructor(status, msg, data) { super(msg); this.status = status; this.data = data; } }
+export async function api(method, path, body) {
+  let r;
+  const isForm = body instanceof FormData;
+  try {
+    r = await fetch(path, { method, headers: body && !isForm ? { 'Content-Type': 'application/json' } : {}, body: body ? (isForm ? body : JSON.stringify(body)) : undefined, credentials: 'same-origin' });
+  } catch { throw new ApiError(0, '인터넷 연결을 확인해 주세요.'); }
+  const data = (r.headers.get('content-type') || '').includes('json') ? await r.json() : null;
+  if (r.status === 401 && path !== '/api/me') { S.me = null; route(); }
+  if (!r.ok) throw new ApiError(r.status, data?.error || '처리하지 못했습니다.', data);
+  return data;
+}
+
+// ───────── 상태 ─────────
+export const S = { me: null, org: null, orgs: [], ai: false, sites: [], kinds: [], badge: 0 };
+export const isAdmin = () => S.org && (S.org.role === 'owner' || S.org.role === 'admin');
+export const isOwner = () => S.org && S.org.role === 'owner';
+export const writable = () => S.sites.filter((s) => s.canWrite);
+export const canApproveAny = () => isAdmin() || S.sites.some((s) => s.canApprove);
+
+export async function loadMe() {
+  try { const d = await api('GET', '/api/me'); S.me = d.me; S.org = d.org; S.orgs = d.orgs; S.ai = d.aiEnabled; document.title = d.appName; $('#appTitle').textContent = d.appName; }
+  catch (e) { S.me = null; if (e.status !== 401) throw e; }
+  if (S.org) S.sites = await api('GET', '/api/sites');
+}
+
+// ───────── 아래 탭: 역할마다 필요한 것만 ─────────
+const ICON = {
+  home: '<svg viewBox="0 0 24 24"><path d="M3 12l9-8 9 8M5 10v10h14V10"/></svg>',
+  write: '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16zM14 6l4 4"/></svg>',
+  inbox: '<svg viewBox="0 0 24 24"><path d="M4 13l3-8h10l3 8v6H4zM4 13h5l1 2h4l1-2h5"/></svg>',
+  list: '<svg viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg>',
+  admin: '<svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-4 4-6 8-6s7 2 8 6"/></svg>',
+};
+export function tabsFor() {
+  const t = [];
+  if (isOwner()) t.push(['home', '한 장']);
+  if (canApproveAny()) t.push(['inbox', '처리함']);
+  if (writable().length) t.push(['write', isAdmin() ? '쓰기' : '오늘 일보']);
+  t.push(['list', '일보']);
+  t.push(isAdmin() ? ['admin', '관리'] : ['me', '내 정보']);
+  return t;
+}
+export function homeTab() {
+  if (isOwner()) return 'home';
+  if (isAdmin()) return 'inbox';
+  if (writable().length) return 'write';
+  return 'list';
+}
+export function renderNav(cur) {
+  const n = $('#nav');
+  if (!S.org) { n.hidden = true; return; }
+  const tabs = tabsFor();
+  n.hidden = tabs.length < 2;
+  n.innerHTML = tabs.map(([k, l]) => `<a href="#${k}" ${cur === k ? 'aria-current="page"' : ''}>${ICON[k] || ICON.admin}${l}${k === 'inbox' && S.badge ? `<span class="badge">${S.badge}</span>` : ''}</a>`).join('');
+  const ob = $('#orgBtn'); ob.hidden = false; ob.textContent = `${S.org.orgName} · ${ROLE[S.org.role]}`;
+}
+
+// ───────── 화면 전환 ─────────
+export const V = $('#view');
+const mod = {};
+const load = (name) => (mod[name] ||= import(`./${name}.js`));
+export async function route() {
+  window.scrollTo(0, 0);
+  if (!S.me || !S.org) {
+    $('#nav').hidden = true; $('#orgBtn').hidden = true;
+    const m = await load('login');
+    return S.me ? m.viewNoOrg() : m.viewLogin();
+  }
+  const h = location.hash.slice(1) || homeTab();
+  const [name, ...rest] = h.split('-');
+  const arg = rest.join('-');
+  const tab = name === 'd' ? 'list' : name === 'q' ? 'home' : name;
+  renderNav(tab);
+  try {
+    if (name === 'write') {
+      const sites = writable();
+      const pick = sites.find((s) => s.id === arg) || sites.find((s) => s.id === store.get(mine('site'), '')) || sites[0];
+      if (!pick) return (await load('views')).viewList();
+      return pick.mode === 'as' ? (await load('as')).viewAS(pick) : (await load('field')).viewField(pick);
+    }
+    if ((name === 'home' || name === 'q') && isOwner()) return (await load('owner')).viewOverview(name === 'q' ? arg : '');
+    if (name === 'inbox' && canApproveAny()) return (await load('inbox')).viewInbox();
+    if (name === 'd') return (await load('views')).viewDaily(arg);
+    if (name === 'admin' && isAdmin()) return (await load('admin')).viewAdmin(arg || 'members');
+    if (name === 'me') return (await load('views')).viewMe();
+    if (name === 'list') return (await load('views')).viewList();
+    location.replace('#' + homeTab());
+  } catch (e) {
+    V.innerHTML = `<p class="warn">${esc(e.message)}</p>${(await outbox.count()) ? '<p class="meta">휴대폰에 보관된 것은 연결되면 자동으로 보냅니다.</p>' : ''}<div class="btns"><button id="rt">다시 시도</button></div>`;
+    $('#rt').addEventListener('click', route);
+  }
+}
+addEventListener('hashchange', route);
+addEventListener('online', () => { flushOutbox(); if (V.querySelector('#rt')) route(); });
+
+export async function logout() {
+  const n = await outbox.count();
+  if (n && !confirmInline(`보내지 못한 ${n}건이 이 휴대폰에서 지워집니다. 그래도 로그아웃할까요?`)) return;
+  try { await api('POST', '/api/auth/logout'); } catch {}
+  await outbox.clearUser(S.me?.id);
+  for (const k of ['draft', 'site', 'asDraft']) store.del(mine(k));
+  S.me = null; S.org = null; route();
+}
+// 브라우저 확인창은 쓰지 않는다(앱처럼 보이게): 두 번 누르기로 확인
+let sure = '';
+function confirmInline(msg) { if (sure === msg) { sure = ''; return true; } sure = msg; toast(msg + ' (한 번 더 누르면 진행)'); return false; }
+
+// ───────── 휴대폰 보관함(연결이 끊겨도 잃지 않게). 사진도 함께 보관하려고 IndexedDB 사용 ─────────
+const DB = 'field-app', OS = 'outbox';
+function idb() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open(DB, 1);
+    r.onupgradeneeded = () => r.result.createObjectStore(OS, { keyPath: 'id' });
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
+}
+async function tx(mode, fn) {
+  const db = await idb();
+  return new Promise((res, rej) => { const t = db.transaction(OS, mode); const out = fn(t.objectStore(OS)); t.oncomplete = () => res(out?.result ?? out); t.onerror = () => rej(t.error); });
+}
+export const outbox = {
+  async add(item) { await tx('readwrite', (s) => s.put({ ...item, id: item.id || uid(), userId: S.me?.id, orgId: S.org?.orgId, at: Date.now() })); },
+  async all() { try { const all = await tx('readonly', (s) => s.getAll()); return all.filter((x) => x.userId === S.me?.id).sort((a, b) => a.at - b.at); } catch { return []; } },
+  async count() { return (await this.all()).length; },
+  async del(id) { await tx('readwrite', (s) => s.delete(id)); },
+  async clearUser(userId) { try { const all = await tx('readonly', (s) => s.getAll()); await tx('readwrite', (s) => { for (const x of all) if (x.userId === userId) s.delete(x.id); }); } catch {} },
+};
+let flushing = false;
+export async function flushOutbox() {
+  if (flushing || !S.org) return 0;
+  flushing = true;
+  let sent = 0;
+  try {
+    for (const it of await outbox.all()) {
+      if (it.orgId !== S.org.orgId) continue;
+      try {
+        if (it.kind === 'photo') { const f = new FormData(); for (const [k, v] of Object.entries(it.fields)) f.set(k, v); f.set('file', it.blob, 'photo.jpg'); await api('POST', '/api/photos', f); }
+        else await api('POST', it.kind === 'visit' ? '/api/visits' : '/api/dailies', it.payload);
+        await outbox.del(it.id); sent++;
+      } catch (e) { if (e.status === 0) break; await outbox.del(it.id); toast(`보관한 1건을 보내지 못했습니다: ${e.message}`); }
+    }
+  } finally { flushing = false; }
+  if (sent) toast(`보관해 둔 ${sent}건을 보냈습니다.`);
+  return sent;
+}
+
+/** 서버에 보내되, 연결이 없으면 휴대폰에 보관. 결과: {ok, saved:'server'|'phone', data} */
+export async function sendOrKeep(kind, payload, extra = {}) {
+  try {
+    if (kind === 'photo') { const f = new FormData(); for (const [k, v] of Object.entries(payload)) f.set(k, v); f.set('file', extra.blob, 'photo.jpg'); return { saved: 'server', data: await api('POST', '/api/photos', f) }; }
+    return { saved: 'server', data: await api('POST', kind === 'visit' ? '/api/visits' : '/api/dailies', payload) };
+  } catch (e) {
+    if (e.status !== 0) throw e;
+    await outbox.add(kind === 'photo' ? { kind, fields: payload, blob: extra.blob } : { kind, payload });
+    return { saved: 'phone' };
+  }
+}
+
+// ───────── 사진 줄이기(휴대폰에서 1600px·600KB 이하 JPG로) ─────────
+export async function shrinkPhoto(file) {
+  const bmp = await createImageBitmap(file).catch(() => null);
+  if (!bmp) throw new Error('사진을 읽지 못했습니다.');
+  for (const [max, q] of [[1600, 0.72], [1280, 0.6], [1024, 0.5]]) {
+    const k = Math.min(1, max / Math.max(bmp.width, bmp.height));
+    const cv = document.createElement('canvas'); cv.width = Math.round(bmp.width * k); cv.height = Math.round(bmp.height * k);
+    cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height);
+    const blob = await new Promise((r) => cv.toBlob(r, 'image/jpeg', q));
+    if (blob && blob.size <= 600 * 1024) return blob;
+  }
+  throw new Error('사진이 너무 커서 줄이지 못했습니다.');
+}
+
+// ───────── 말로 입력(브라우저가 지원하면 큰 마이크 버튼, 아니면 키보드 마이크) ─────────
+export function attachMic(btn, area, onChange) {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) { btn.classList.add('kbd'); btn.addEventListener('click', () => { area.focus(); toast('키보드의 마이크 버튼을 눌러 말해 주세요.'); }); return; }
+  let rec = null;
+  btn.addEventListener('click', () => {
+    if (rec) { rec.stop(); return; }
+    rec = new SR(); rec.lang = 'ko-KR'; rec.interimResults = true; rec.continuous = true;
+    const base = area.value ? area.value.replace(/\s*$/, ' ') : '';
+    let fin = '';
+    rec.onresult = (ev) => { let interim = ''; for (let i = ev.resultIndex; i < ev.results.length; i++) { const t = ev.results[i][0].transcript; if (ev.results[i].isFinal) fin += t + ' '; else interim += t; } area.value = base + fin + interim; onChange?.(); };
+    rec.onend = () => { rec = null; btn.classList.remove('on'); btn.setAttribute('aria-pressed', 'false'); };
+    rec.onerror = () => toast('마이크를 쓸 수 없습니다. 키보드의 마이크 버튼을 써 주세요.');
+    rec.start(); btn.classList.add('on'); btn.setAttribute('aria-pressed', 'true');
+  });
+}
+
+// ───────── 시작 ─────────
+addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); S.install = e; });
+$('#orgBtn').addEventListener('click', () => (location.hash = '#me'));
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+loadMe().then(() => { route(); flushOutbox(); }).catch((e) => { V.innerHTML = `<p class="warn">${esc(e.message)}</p><div class="btns"><button id="rl">다시 시도</button></div>`; $('#rl').addEventListener('click', () => location.reload()); });

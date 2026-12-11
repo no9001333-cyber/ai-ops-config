@@ -753,6 +753,28 @@ app.get('/api/export/dailies.csv', async (c) => {
   });
 });
 
+// 회사 자료 전체 내보내기(다른 시스템으로 옮길 때). 소유자만. 사진은 목록만(본문은 /api/photos/:id).
+app.get('/api/export/all.json', async (c) => {
+  const m = mem(c, 'owner');
+  const q = (sql: string) => c.env.DB.prepare(sql).bind(m.orgId).all<any>().then((r) => r.results);
+  const out = {
+    format: 'field-app-export', version: 1, exportedAt: nowIso(),
+    org: await c.env.DB.prepare('SELECT id, name, created_at FROM orgs WHERE id=?').bind(m.orgId).first(),
+    members: await q(`SELECT u.id, u.name, u.email, m.role, m.status, m.title, m.created_at, m.removed_at FROM members m JOIN users u ON u.id=m.user_id WHERE m.org_id=?`),
+    kinds: (await q('SELECT * FROM kinds WHERE org_id=?')).map((k: any) => ({ ...k, items: parseJson(k.items, []), checks: parseJson(k.checks, []) })),
+    sites: await q('SELECT * FROM sites WHERE org_id=?'),
+    siteMembers: await q('SELECT x.* FROM site_members x JOIN sites s ON s.id=x.site_id WHERE s.org_id=?'),
+    dailies: (await q('SELECT * FROM dailies WHERE org_id=? ORDER BY day, created_at')).map((d: any) => ({ ...d, summary: parseJson(d.summary, {}), tags: String(d.tags || '').split(',').filter(Boolean) })),
+    visits: await q('SELECT * FROM visits WHERE org_id=? ORDER BY created_at'),
+    photos: await q('SELECT id, daily_id, visit_id, kind, mime, bytes, caption, author_id, created_at FROM photos WHERE org_id=?'),
+    decisions: await q('SELECT * FROM decisions WHERE org_id=?'),
+    deadlines: await q('SELECT * FROM deadlines WHERE org_id=?'),
+    audit: await q('SELECT * FROM audit WHERE org_id=? ORDER BY id'),
+  };
+  await audit(c.env, m.orgId, c.get('me').id, 'export.all', '', `일보 ${out.dailies.length}건`);
+  return new Response(JSON.stringify(out, null, 1), { headers: { 'Content-Type': 'application/json; charset=utf-8', 'Content-Disposition': `attachment; filename="company-${kstDay()}.json"`, 'Cache-Control': 'no-store' } });
+});
+
 app.get('/api/audit', async (c) => {
   const m = mem(c, 'admin');
   const rows = (await c.env.DB.prepare(`SELECT a.action, a.target, a.detail, a.at, u.name FROM audit a LEFT JOIN users u ON u.id=a.user_id WHERE a.org_id=? ORDER BY a.id DESC LIMIT 200`).bind(m.orgId).all<any>()).results;
@@ -941,7 +963,7 @@ app.get('/api/overview', async (c) => {
     const sites = (await c.env.DB.prepare(`SELECT id, name FROM sites WHERE org_id=? AND state='active' ORDER BY name`).bind(o.id).all<any>()).results;
     const got = (await c.env.DB.prepare(`SELECT d.id, d.site_id, d.state, d.tags, d.raw, s.name AS site FROM dailies d JOIN sites s ON s.id=d.site_id WHERE d.org_id=? AND d.day=? AND d.hidden=0`).bind(o.id, today).all<any>()).results;
     const wrote = new Set(got.map((g: any) => g.site_id));
-    const signals = got.filter((g: any) => g.tags).map((g: any) => ({ id: g.id, site: g.site, tags: String(g.tags).split(',').filter(Boolean), preview: g.raw.slice(-140) }))
+    const signals = got.filter((g: any) => g.tags).map((g: any) => ({ id: g.id, site: g.site, tags: String(g.tags).split(',').filter(Boolean), preview: g.raw.split('\n').slice(-2).join(' / ').replace(/\[\d{2}:\d{2}\]\s*/g, '').slice(-160) }))
       .sort((a: any, b: any) => (b.tags.includes('안전') ? 1 : 0) - (a.tags.includes('안전') ? 1 : 0));
     const decisions = (await c.env.DB.prepare(`SELECT id, title, due, detail FROM decisions WHERE org_id=? AND status='pending' ORDER BY CASE WHEN due='' THEN 1 ELSE 0 END, due, created_at LIMIT 10`).bind(o.id).all<any>()).results
       .map((d: any) => ({ ...d, detail: d.detail.slice(0, 160) }));

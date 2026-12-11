@@ -170,6 +170,15 @@ describe('대표 하루 한 장', () => {
     expect((await owner.call('POST', '/api/push/subscribe', { endpoint: 'https://169.254.169.254/x', keys: { p256dh: 'a', auth: 'b' } })).status).toBe(400);
     expect((await owner.call('POST', '/api/push/subscribe', { endpoint: 'https://fcm.googleapis.com/fcm/send/abc', keys: { p256dh: 'BAAA', auth: 'AAAA' } })).status).toBe(200);
   });
+  it('전체 내보내기는 소유자만, 다른 회사 자료는 없음', async () => {
+    const { owner, s1 } = await setup();
+    await owner.call('POST', '/api/dailies', { siteId: s1, raw: '배관' });
+    const adm = await invite(owner, 'a@co.kr', 'admin');
+    expect((await adm.call('GET', '/api/export/all.json')).status).toBe(403);
+    const r = await owner.call('GET', '/api/export/all.json');
+    expect(r.data.dailies.length).toBe(1);
+    expect(r.data.sites.length).toBe(2);
+  });
   it('설치 키는 소유자가 생긴 뒤엔 못 쓴다', async () => {
     env.SETUP_TOKEN = 'x'.repeat(30);
     await setup();

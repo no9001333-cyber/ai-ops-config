@@ -1,0 +1,70 @@
+import { $, esc, api, S, store, loadMe, route, flushOutbox, logout, V } from './core.js';
+
+// ───────── 로그인 ─────────
+export function viewLogin() {
+  const q = new URLSearchParams(location.search);
+  const invite = q.get('invite') || store.get('invite', '');
+  if (q.get('invite')) store.set('invite', q.get('invite'));
+  const setup = q.get('setup');
+  const done = async () => { store.set('invite', ''); history.replaceState(null, '', '/' + location.hash); await loadMe(); route(); flushOutbox(); };
+  if (invite && !q.get('code')) {
+    V.innerHTML = `<div class="login card"><h2>들어가기</h2><p class="meta">회사에서 보낸 링크입니다. 한 번 들어오면 이 휴대폰에서는 계속 로그인되어 있습니다.</p>
+      <form id="lf"><label for="ln">이름 (처음 한 번)</label><input id="ln" autocomplete="name" placeholder="예: 홍길동" maxlength="40">
+      <div class="btns"><button class="main">들어가기</button></div></form><p id="msg" class="hint"></p></div>`;
+    $('#lf').addEventListener('submit', async (e) => {
+      e.preventDefault(); $('#msg').textContent = '확인 중…';
+      try { await api('POST', '/api/auth/link', { invite, name: $('#ln').value }); await done(); }
+      catch (er) { store.set('invite', ''); $('#msg').textContent = er.message; }
+    });
+    return;
+  }
+  if (setup) {
+    V.innerHTML = `<div class="login card"><h2>처음 설정</h2><p class="meta">회사 소유자 계정을 만듭니다. 이 주소는 다른 사람에게 보내지 마세요.</p>
+      <form id="sf"><label for="se">이메일</label><input id="se" type="email" required autocomplete="email"><label for="sn2">이름</label><input id="sn2" maxlength="40" autocomplete="name">
+      <div class="btns"><button class="main">시작</button></div></form><p id="msg" class="hint"></p></div>`;
+    $('#sf').addEventListener('submit', async (e) => {
+      e.preventDefault(); $('#msg').textContent = '확인 중…';
+      try { await api('POST', '/api/auth/setup', { token: setup, email: $('#se').value, name: $('#sn2').value }); history.replaceState(null, '', '/'); await loadMe(); route(); }
+      catch (er) { $('#msg').textContent = er.message; }
+    });
+    return;
+  }
+  V.innerHTML = `<div class="login card">
+    <h2>로그인</h2><p class="meta">${invite ? '초대받은 이메일을 넣으면 코드를 보내 드립니다.' : '회사 이메일을 넣으면 로그인 코드를 보내 드립니다.'} 비밀번호는 없습니다.</p>
+    <form id="f1"><label for="em">이메일</label><input id="em" type="email" autocomplete="email" inputmode="email" required value="${esc(q.get('email') || store.get('email', ''))}">
+    <div class="btns"><button class="main" id="b1">코드 받기</button></div></form>
+    <form id="f2" hidden><label for="cd">받은 코드 6자리</label><input id="cd" inputmode="numeric" autocomplete="one-time-code" pattern="\\d{6}" maxlength="6" required>
+    <label for="nm">이름 (처음 한 번)</label><input id="nm" autocomplete="name" placeholder="예: 홍길동">
+    <div class="btns"><button class="main">로그인</button><button type="button" class="link" id="again">코드 다시 받기</button></div></form>
+    <p id="msg" class="hint"></p></div>`;
+  const msg = $('#msg');
+  const send = async (e) => {
+    e?.preventDefault(); msg.textContent = '보내는 중…';
+    try {
+      const d = await api('POST', '/api/auth/request', { email: $('#em').value });
+      store.set('email', $('#em').value.trim());
+      $('#f2').hidden = false; $('#cd').focus();
+      msg.textContent = d.devCode ? `시험 모드 코드: ${d.devCode}` : d.mailed ? '메일로 코드를 보냈습니다(10분 안에 입력).' : '지금은 메일로 코드를 보낼 수 없습니다. 관리자에게 로그인 링크를 받아 주세요.';
+    } catch (er) { msg.textContent = er.message; }
+  };
+  $('#f1').addEventListener('submit', send);
+  $('#again').addEventListener('click', send);
+  $('#f2').addEventListener('submit', async (e) => {
+    e.preventDefault(); msg.textContent = '확인 중…';
+    try {
+      await api('POST', '/api/auth/verify', { email: $('#em').value, code: $('#cd').value.trim(), name: $('#nm').value, invite: invite || undefined });
+      store.set('invite', ''); history.replaceState(null, '', '/' + location.hash);
+      await loadMe(); route(); flushOutbox();
+    } catch (er) { msg.textContent = er.message; }
+  });
+}
+
+export function viewNoOrg() {
+  V.innerHTML = `<div class="login card"><h2>회사 만들기</h2>
+    <p class="meta">이미 쓰는 회사가 있으면 관리자에게 초대 링크를 받아 열어 주세요. 새로 시작하면 만든 사람이 소유자가 됩니다.</p>
+    <form id="f"><label for="cn">회사 이름</label><input id="cn" required maxlength="60"><label for="ct">내 직함 (선택)</label><input id="ct" maxlength="30">
+    <div class="btns"><button class="main">만들기</button><button type="button" class="link" id="lo">로그아웃</button></div></form><p id="msg" class="hint"></p></div>`;
+  $('#f').addEventListener('submit', async (e) => { e.preventDefault(); try { await api('POST', '/api/orgs', { name: $('#cn').value, title: $('#ct').value }); await loadMe(); location.hash = '#admin-sites'; route(); } catch (er) { $('#msg').textContent = er.message; } });
+  $('#lo').addEventListener('click', logout);
+}
+

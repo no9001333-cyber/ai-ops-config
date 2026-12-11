@@ -1,0 +1,35 @@
+// 대표·소유자 하루 한 장: 내가 맡은 회사 전부를 한 화면에. 위에서부터 결정 → 안전 신호 → 마감 → 안 들어온 현장.
+import { $, esc, api, toast, dday, ddLabel, V } from './core.js';
+import { pushState, pushOn, PUSH_TEXT } from './push.js';
+
+export async function viewOverview(focusId = '') {
+  V.innerHTML = '<p class="empty">불러오는 중…</p>';
+  const [ov, ps] = await Promise.all([api('GET', '/api/overview'), pushState().catch(() => 'unsupported')]);
+  const all = ov.orgs;
+  const nDec = all.reduce((a, o) => a + o.decisions.length, 0);
+  const nSafe = all.reduce((a, o) => a + o.signals.filter((s) => s.tags.includes('안전')).length, 0);
+  const nDl = all.reduce((a, o) => a + o.deadlines.filter((d) => (dday(d.due) ?? 9) <= 1).length, 0);
+  const nMiss = all.reduce((a, o) => a + o.missing.length, 0);
+  V.innerHTML = `
+  <div class="read four"><div><b class="${nDec ? 'hot' : ''}">${nDec}</b><span>결정</span></div><div><b class="${nSafe ? 'hot' : ''}">${nSafe}</b><span>안전</span></div>
+    <div><b class="${nDl ? 'hot' : ''}">${nDl}</b><span>마감 D-1</span></div><div><b>${nMiss}</b><span>일보 없음</span></div></div>
+  ${ps === 'ready' || ps === 'install' ? `<div class="card note"><b>휴대폰 알림</b><p class="meta">${PUSH_TEXT[ps]}</p>${ps === 'ready' ? '<div class="btns"><button class="main" id="pon">알림 켜기</button></div>' : ''}</div>` : ''}
+  ${all.map((o) => `<section class="org-block">
+    <h2>${esc(o.name)} <span class="meta">일보 ${o.wrote}/${o.sites}${o.pending ? ` · 확인 대기 ${o.pending}` : ''}</span></h2>
+    ${o.decisions.map((d) => `<div class="card dec ${d.id === focusId ? 'focus' : ''}" id="q-${esc(d.id)}" data-q="${esc(d.id)}">
+      <b>${esc(d.title)}</b>${d.due ? ` <span class="tag ${(dday(d.due) ?? 9) <= 1 ? 'hot' : 'pending'}">${ddLabel(dday(d.due))}</span>` : ''}
+      ${d.detail ? `<p class="meta pre">${esc(d.detail)}</p>` : ''}
+      ${o.canDecide ? `<input data-c maxlength="300" placeholder="이유·조건 (선택)"><div class="btns"><button class="go" data-a="go">Go</button><button class="stop" data-a="stop">Stop</button><button data-a="hold">보류</button></div>` : '<p class="meta">결정은 소유자만 합니다.</p>'}</div>`).join('')}
+    ${o.signals.map((s) => `<a class="card sig ${s.tags.includes('안전') ? 'alarm' : ''}" href="#d-${esc(s.id)}">${s.tags.map((t) => `<span class="tag ${t === '안전' ? 'hot' : 'pending'}">${esc(t)}</span>`).join('')}<b>${esc(s.site)}</b><div class="meta">${esc(s.preview)}</div></a>`).join('')}
+    ${o.deadlines.map((d) => { const x = dday(d.due); return `<div class="card dl"><div class="dd ${x !== null && x <= 1 ? 'hot' : x !== null && x <= 3 ? 'warn' : ''}">${ddLabel(x)}</div><div>${esc(d.title)}<div class="meta">${esc(d.due)}</div></div></div>`; }).join('')}
+    ${o.missing.length ? `<p class="meta">오늘 일보 없음: ${o.missing.map(esc).join(', ')}</p>` : ''}
+    ${!o.decisions.length && !o.signals.length && !o.deadlines.length && !o.missing.length ? '<p class="empty">특이사항 없음</p>' : ''}
+  </section>`).join('') || '<p class="empty">맡은 회사가 없습니다.</p>'}`;
+  $('#pon')?.addEventListener('click', async () => { try { await pushOn(); viewOverview(); } catch (e) { toast(e.message); } });
+  if (focusId) document.getElementById('q-' + focusId)?.scrollIntoView({ block: 'center' });
+  V.querySelectorAll('.dec [data-a]').forEach((b) => b.addEventListener('click', async () => {
+    const c = b.closest('[data-q]');
+    try { await api('POST', `/api/decisions/${c.dataset.q}/decide`, { status: b.dataset.a, comment: c.querySelector('[data-c]').value }); toast(`${b.textContent}(으)로 기록했습니다.`); viewOverview(); }
+    catch (e) { toast(e.message); }
+  }));
+}
