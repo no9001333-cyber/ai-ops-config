@@ -39,3 +39,6 @@
 
 ## 조직도
 `python3 scripts/make_org_chart.py <출력.html>` — `agents/registry.json`과 `rules/조직_사람.json`에서 AI 에이전트 + 사람 조직도를 만듭니다. 목록이 바뀐 날 다시 실행합니다.
+
+## 에이전트별 저장 공간
+`python3 scripts/make_agent_dirs.py <작업 폴더>/에이전트 [--all]` — 에이전트마다 원데이터·작업·산출물·학습노트·실행기록을 만듭니다(운영규범 8-3). 자료 자체는 이 저장소에 올리지 않습니다.
