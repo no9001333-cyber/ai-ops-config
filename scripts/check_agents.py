@@ -20,7 +20,7 @@ REQUIRED_SECTIONS = ["## 역할", "## 입력", "## 출력", "## 금지", "## 검
 ALLOWED_TOOLS = {"Read", "Grep", "Glob", "Write", "Edit", "Bash", "WebSearch", "WebFetch"}
 READ_ONLY = {"plan-legal", "plan-redteam"}
 WRITE_TOOLS = {"Write", "Edit", "Bash"}
-MODELS = {"opus", "sonnet", "haiku", "inherit"}
+MODELS = {"opus", "sonnet", "haiku", "fable", "inherit"}
 
 
 def front_matter(text):
