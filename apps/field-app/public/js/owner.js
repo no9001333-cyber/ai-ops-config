@@ -25,6 +25,7 @@ export async function viewOverview(focusId = '') {
     ${o.deadlines.map((d) => { const x = dday(d.due); return `<div class="card dl"><div class="dd ${x !== null && x <= 1 ? 'hot' : x !== null && x <= 3 ? 'warn' : ''}">${ddLabel(x)}</div><div>${esc(d.title)}<div class="meta">${esc(d.due)}</div></div></div>`; }).join('')}
     ${o.deadlinesTotal > o.deadlines.length ? `<p class="meta">마감 외 ${o.deadlinesTotal - o.deadlines.length}건 더 있음</p>` : ''}${o.overdue ? `<p class="meta hot">지난 마감 ${o.overdue}건 처리 안 됨</p>` : ''}
     ${o.missing.length ? `<p class="meta">오늘 일보 없음: ${o.missing.map(esc).join(', ')}</p>` : ''}
+    ${o.decidedToday?.length ? `<p class="meta">최근 결정: ${o.decidedToday.map((d) => `${esc(d.title)} ${d.status === 'go' ? 'Go' : 'Stop'}(${esc(d.by || '')})`).join(', ')}</p>` : ''}
     ${o.signalsTotal > o.signals.length ? `<p class="meta">신호 외 ${o.signalsTotal - o.signals.length}건 더 있음</p>` : ''}
     ${o.quietTotal ? `<p class="meta">오늘 안 쓴 사람 ${o.quietTotal}명: ${o.quietPeople.map(esc).join(', ')}${o.quietTotal > o.quietPeople.length ? ' 외' : ''}</p>` : ''}
     ${!o.decisions.length && !o.signals.length && !o.deadlines.length && !o.missing.length ? '<p class="empty">특이사항 없음</p>' : ''}

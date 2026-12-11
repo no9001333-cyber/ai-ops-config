@@ -641,12 +641,15 @@ app.post('/api/decisions/:id/decide', async (c) => {
   if (findSensitive(comment).length) throw new HttpError(422, '이유에 넣을 수 없는 정보가 있습니다.');
   const pending = status === 'pending';
   const prev = await c.env.DB.prepare('SELECT d.status, d.decided_by, u.name FROM decisions d LEFT JOIN users u ON u.id=d.decided_by WHERE d.id=?').bind(c.req.param('id')).first<any>();
-  if (prev?.decided_by && prev.decided_by !== c.get('me').id && ['go', 'stop'].includes(prev.status) && b.override !== true)
-    throw new HttpError(409, `이미 ${prev.name || '다른 소유자'}님이 ${prev.status === 'go' ? 'Go' : 'Stop'}로 결정했습니다. 바꾸려면 한 번 더 누르세요.`, { decidedBy: prev.name, status: prev.status });
+  if (prev?.decided_by && prev.decided_by !== c.get('me').id && ['go', 'stop', 'hold'].includes(prev.status) && b.override !== true)
+    throw new HttpError(409, `이미 ${prev.name || '다른 소유자'}님이 ${prev.status === 'go' ? 'Go' : prev.status === 'hold' ? '보류' : 'Stop'}로 결정했습니다. 바꾸려면 한 번 더 누르세요.`, { decidedBy: prev.name, status: prev.status });
   const r = await c.env.DB.prepare('UPDATE decisions SET status=?, comment=?, decided_by=?, decided_at=? WHERE id=? AND org_id=?')
     .bind(status, pending ? '' : comment, pending ? null : c.get('me').id, pending ? null : nowIso(), c.req.param('id'), m.orgId).run();
   if (!r.meta.changes) throw new HttpError(404, '안건을 찾을 수 없습니다.');
   await audit(c.env, m.orgId, c.get('me').id, `decision.${status}`, c.req.param('id'), `${prev?.status || ''}→${status} ${comment}`.trim());
+  // 남의 결정을 바꾸면 앞 결정자에게 알림
+  if (prev?.decided_by && prev.decided_by !== c.get('me').id && prev.status !== status)
+    await later(c, notify(c.env, m.orgId, [], { title: '[결정 바뀜] 내가 결정한 안건', body: `${c.get('me').name}님이 ${prev.status}→${status}로 바꿨습니다. ${comment}`.slice(0, 120), url: `/#q-${c.req.param('id')}`, tag: 'qc-' + c.req.param('id'), urgent: true }, 'decision', `qc:${c.req.param('id')}:${Date.now()}`, prev.decided_by));
   return c.json({ ok: true });
 });
 
@@ -1036,6 +1039,8 @@ app.get('/api/overview', async (c) => {
     const signals = signalsAll.slice(0, 30);
     const decAll = (await c.env.DB.prepare(`SELECT id, title, due, detail, status FROM decisions WHERE org_id=? AND status IN ('pending','hold') ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, CASE WHEN due='' THEN 1 ELSE 0 END, due, created_at`).bind(o.id).all<any>()).results;
     const decisions = decAll.slice(0, 20).map((d: any) => ({ ...d, detail: d.detail.slice(0, 160) }));
+    // 오늘 결정된 안건(누가 무엇으로) — 다른 소유자가 바꾼 결정도 사라지지 않고 하루 동안 보임
+    const decidedToday = (await c.env.DB.prepare(`SELECT d.id, d.title, d.status, u.name AS by FROM decisions d LEFT JOIN users u ON u.id=d.decided_by WHERE d.org_id=? AND d.status IN ('go','stop') AND d.decided_at>=? ORDER BY d.decided_at DESC LIMIT 10`).bind(o.id, new Date(Date.now() - 864e5).toISOString()).all<any>()).results;
     const dlAll = (await c.env.DB.prepare(`SELECT id, due, title FROM deadlines WHERE org_id=? AND status='open' AND due<=? ORDER BY due`).bind(o.id, addDays(today, 7)).all<any>()).results;
     const overdue = dlAll.filter((d: any) => d.due < today);
     const upcoming = dlAll.filter((d: any) => d.due >= today);
@@ -1045,7 +1050,7 @@ app.get('/api/overview', async (c) => {
     out.push({ id: o.id, name: o.name, role: o.role, canDecide: o.role === 'owner', sites: sites.length, wrote: wrote.size,
       missing: sites.filter((s: any) => !wrote.has(s.id)).map((s: any) => s.name), pending, signals, decisions, deadlines,
       decisionsTotal: decAll.length, deadlinesTotal: dlAll.length, overdue: overdue.length,
-      signalsTotal: signalsAll.length, dueSoon, quietPeople: quiet.slice(0, 30).map((q: any) => `${q.site} ${q.name}`), quietTotal: quiet.length });
+      signalsTotal: signalsAll.length, dueSoon, decidedToday, quietPeople: quiet.slice(0, 30).map((q: any) => `${q.site} ${q.name}`), quietTotal: quiet.length });
   }
   return c.json({ today, orgs: out });
 });
