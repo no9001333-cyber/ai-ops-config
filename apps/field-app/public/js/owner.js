@@ -6,7 +6,7 @@ export async function viewOverview(focusId = '') {
   V.innerHTML = '<p class="empty">불러오는 중…</p>';
   const [ov, ps] = await Promise.all([api('GET', '/api/overview'), pushState().catch(() => 'unsupported')]);
   const all = ov.orgs;
-  const nDec = all.reduce((a, o) => a + o.decisions.length, 0);
+  const nDec = all.reduce((a, o) => a + o.decisions.filter((d) => d.status !== 'hold').length, 0);
   const nSafe = all.reduce((a, o) => a + o.signals.filter((s) => s.tags.includes('안전')).length, 0);
   const nDl = all.reduce((a, o) => a + o.deadlines.filter((d) => (dday(d.due) ?? 9) <= 1).length, 0);
   const nMiss = all.reduce((a, o) => a + o.missing.length, 0);
@@ -17,11 +17,13 @@ export async function viewOverview(focusId = '') {
   ${all.map((o) => `<section class="org-block">
     <h2>${esc(o.name)} <span class="meta">일보 ${o.wrote}/${o.sites}${o.pending ? ` · 확인 대기 ${o.pending}` : ''}</span></h2>
     ${o.decisions.map((d) => `<div class="card dec ${d.id === focusId ? 'focus' : ''}" id="q-${esc(d.id)}" data-q="${esc(d.id)}">
-      <b>${esc(d.title)}</b>${d.due ? ` <span class="tag ${(dday(d.due) ?? 9) <= 1 ? 'hot' : 'pending'}">${ddLabel(dday(d.due))}</span>` : ''}
+      ${d.status === 'hold' ? '<span class="tag pending">보류 중</span> ' : ''}<b>${esc(d.title)}</b>${d.due ? ` <span class="tag ${(dday(d.due) ?? 9) <= 1 ? 'hot' : 'pending'}">${ddLabel(dday(d.due))}</span>` : ''}
       ${d.detail ? `<p class="meta pre">${esc(d.detail)}</p>` : ''}
       ${o.canDecide ? `<input data-c maxlength="300" placeholder="이유·조건 (선택)"><div class="btns"><button class="go" data-a="go">Go</button><button class="stop" data-a="stop">Stop</button><button data-a="hold">보류</button></div>` : '<p class="meta">결정은 소유자만 합니다.</p>'}</div>`).join('')}
+    ${o.decisionsTotal > o.decisions.length ? `<p class="meta">안건 외 ${o.decisionsTotal - o.decisions.length}건 더 있음</p>` : ''}
     ${o.signals.map((s) => `<a class="card sig ${s.tags.includes('안전') ? 'alarm' : ''}" href="#d-${esc(s.id)}">${s.tags.map((t) => `<span class="tag ${t === '안전' ? 'hot' : 'pending'}">${esc(t)}</span>`).join('')}<b>${esc(s.site)}</b><div class="meta">${esc(s.preview)}</div></a>`).join('')}
     ${o.deadlines.map((d) => { const x = dday(d.due); return `<div class="card dl"><div class="dd ${x !== null && x <= 1 ? 'hot' : x !== null && x <= 3 ? 'warn' : ''}">${ddLabel(x)}</div><div>${esc(d.title)}<div class="meta">${esc(d.due)}</div></div></div>`; }).join('')}
+    ${o.deadlinesTotal > o.deadlines.length ? `<p class="meta">마감 외 ${o.deadlinesTotal - o.deadlines.length}건 더 있음</p>` : ''}${o.overdue ? `<p class="meta hot">지난 마감 ${o.overdue}건 처리 안 됨</p>` : ''}
     ${o.missing.length ? `<p class="meta">오늘 일보 없음: ${o.missing.map(esc).join(', ')}</p>` : ''}
     ${!o.decisions.length && !o.signals.length && !o.deadlines.length && !o.missing.length ? '<p class="empty">특이사항 없음</p>' : ''}
   </section>`).join('') || '<p class="empty">맡은 회사가 없습니다.</p>'}`;

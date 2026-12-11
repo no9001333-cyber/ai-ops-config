@@ -27,7 +27,7 @@ export async function notify(env: Env, orgId: string, roles: Role[], msg: PushMe
     const k = `${key}:${u.user_id}`;
     if (await env.DB.prepare('SELECT 1 FROM alerts_sent WHERE key=?').bind(k).first()) continue;
     if (!urgent && kind !== 'summary') {
-      const n = await env.DB.prepare(`SELECT COUNT(*) AS n FROM alerts_sent WHERE user_id=? AND day=? AND kind NOT IN ('safety','summary','test')`).bind(u.user_id, day).first<any>();
+      const n = await env.DB.prepare(`SELECT COUNT(*) AS n FROM alerts_sent WHERE user_id=? AND day=? AND kind NOT IN ('safety','summary','test','decision')`).bind(u.user_id, day).first<any>();
       if (n.n >= DAILY_CAP) continue;
     }
     const subs = (await env.DB.prepare('SELECT endpoint_hash, endpoint, p256dh, auth FROM push_subs WHERE user_id=?').bind(u.user_id).all<any>()).results;
@@ -49,6 +49,9 @@ export async function notify(env: Env, orgId: string, roles: Role[], msg: PushMe
 /** 마감 알림: 오늘·내일 마감 */
 export async function deadlineAlerts(env: Env) {
   const today = kstDay(), tomorrow = addDays(today, 1);
+  // 밤사이 조용한 시간에 생겨 못 보낸 결정 안건은 아침에 보낸다(같은 이름표라 이미 받은 사람은 다시 안 감).
+  const decs = (await env.DB.prepare(`SELECT id, org_id, title, due FROM decisions WHERE status='pending'`).all<any>()).results;
+  for (const q of decs) await notify(env, q.org_id, ['owner'], { title: `[결정 필요] ${String(q.title).slice(0, 60)}`, body: q.due ? `마감 ${q.due}` : '알림에서 바로 Go/Stop 할 수 있습니다.', url: `/#q-${q.id}`, tag: 'q-' + q.id, decisionId: q.id }, 'decision', `q:${q.id}`);
   const rows = (await env.DB.prepare(`SELECT id, org_id, due, title FROM deadlines WHERE status='open' AND due IN (?,?)`).bind(today, tomorrow).all<any>()).results;
   for (const d of rows) {
     const when = d.due === today ? '오늘' : '내일';

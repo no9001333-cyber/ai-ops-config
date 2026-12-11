@@ -199,6 +199,7 @@ app.get('/api/me', async (c) => {
 app.patch('/api/me', async (c) => {
   const b = await body(c);
   const name = str(b.name, 40, '이름');
+  if (findSensitive(name).length) throw new HttpError(422, '이름에 넣을 수 없는 정보가 있습니다.');
   await c.env.DB.prepare('UPDATE users SET name=? WHERE id=?').bind(name, c.get('me').id).run();
   return c.json({ ok: true });
 });
@@ -463,7 +464,7 @@ function checkDay(day: string) {
 }
 function tagList(explicit: unknown, ...texts: string[]) {
   const t = new Set(autoTags(texts.join('\n')));
-  if (Array.isArray(explicit)) for (const x of explicit) if (x === '안전' || x === '요청') t.add(x);
+  if (Array.isArray(explicit)) for (const x of explicit) if (x === '안전' || x === '요청' || x === '날씨') t.add(x);
   return [...t];
 }
 async function seenClient(c: C, orgId: string, clientId: unknown): Promise<string | null> {
@@ -521,7 +522,7 @@ app.post('/api/dailies', async (c) => {
   const missing = (Array.isArray(b.missing) ? b.missing : []).filter((x: unknown) => typeof x === 'string').slice(0, 10) as string[];
   const r = await saveDaily(c, String(b.siteId || ''), day, text, b.tags, summary, missing);
   await rememberClient(c, m.orgId, b.clientId, r.id);
-  if (r.tags.includes('안전')) await later(c, notify(c.env, m.orgId, ['owner', 'admin'], { title: `[안전] ${r.site.name}`, body: text.slice(0, 120), url: `/#d-${r.id}`, tag: 'safety-' + r.id, urgent: true }, 'safety', `safety:${r.id}:${text.length}`));
+  if (autoTags(text).includes('안전') || (Array.isArray(b.tags) && b.tags.includes('안전'))) await later(c, notify(c.env, m.orgId, ['owner', 'admin'], { title: `[안전] ${r.site.name}`, body: text.slice(0, 120), url: `/#d-${r.id}`, tag: 'safety-' + r.id, urgent: true }, 'safety', `safety:${r.id}:${text.length}`));
   return c.json({ ok: true, id: r.id, appended: r.appended, tags: r.tags });
 });
 
@@ -545,8 +546,12 @@ app.patch('/api/dailies/:id', async (c) => {
   const kind = await c.env.DB.prepare('SELECT items FROM kinds WHERE id=?').bind(site.kind_id).first<any>();
   const f = dailyFields(await body(c), parseJson<string[]>(kind?.items, []));
   const tags = tagList(String(d.tags || '').split(',').filter(Boolean), f.raw);
-  await c.env.DB.prepare(`UPDATE dailies SET raw=?, summary=?, missing=?, tags=?, state='pending', updated_at=? WHERE id=?`)
-    .bind(f.raw, JSON.stringify(f.summary), f.missing.join('|'), tags.join(','), nowIso(), d.id).run();
+  // 고치기 전 원문은 지우지 않고 남긴다(사고 기록 덮어쓰기 방지·감사용).
+  await c.env.DB.batch([
+    c.env.DB.prepare('INSERT INTO daily_revisions (id,daily_id,raw,state,reviewed_at,saved_by,saved_at) VALUES (?,?,?,?,?,?,?)').bind(newId('r_'), d.id, d.raw, d.state, d.reviewed_at ?? null, me.id, nowIso()),
+    c.env.DB.prepare(`UPDATE dailies SET raw=?, summary=?, missing=?, tags=?, state='pending', updated_at=? WHERE id=?`)
+      .bind(f.raw, JSON.stringify(f.summary), f.missing.join('|'), tags.join(','), nowIso(), d.id),
+  ]);
   await audit(c.env, m.orgId, me.id, 'daily.update', d.id);
   return c.json({ ok: true });
 });
@@ -627,6 +632,7 @@ app.post('/api/deadlines', async (c) => {
   const b = await body(c);
   const due = str(b.due, 10, '마감일');
   if (!isDay(due)) throw bad('마감일 형식을 확인해 주세요.');
+  if (findSensitive(b.title, b.owner, b.biz).length) throw new HttpError(422, '넣을 수 없는 정보가 있습니다.');
   const id = newId('l_');
   await c.env.DB.prepare('INSERT INTO deadlines (id,org_id,due,title,biz,owner_text,created_at) VALUES (?,?,?,?,?,?,?)')
     .bind(id, m.orgId, due, str(b.title, 200, '내용'), str(b.biz, 40, '사업', false), str(b.owner, 40, '담당', false), nowIso()).run();
@@ -897,7 +903,7 @@ app.post('/api/visits', async (c) => {
     .bind(id, m.orgId, r.id, place, arrivedAt, kstTime(), text, result, revisitDay, parts, signer, sign ? '' : noSign, c.get('me').id, nowIso()).run();
   if (signBytes) await addPhoto(c, m.orgId, r.id, 'image/png', signBytes, 'sign', `${place} 확인`, id);
   await rememberClient(c, m.orgId, b.clientId, id);
-  if (r.tags.includes('안전')) await later(c, notify(c.env, m.orgId, ['owner', 'admin'], { title: `[안전] ${r.site.name}`, body: line.slice(0, 120), url: `/#d-${r.id}`, tag: 'safety-' + r.id, urgent: true }, 'safety', `safety:${id}`));
+  if (autoTags(line).includes('안전')) await later(c, notify(c.env, m.orgId, ['owner', 'admin'], { title: `[안전] ${r.site.name}`, body: line.slice(0, 120), url: `/#d-${r.id}`, tag: 'safety-' + r.id, urgent: true }, 'safety', `safety:${id}`));
   return c.json({ ok: true, id, dailyId: r.id, tags: r.tags });
 });
 
@@ -956,7 +962,10 @@ app.post('/api/dailies/:id/hide', async (c) => {
   const m = mem(c, 'admin');
   const b = await body(c);
   const hidden = b.hidden === false ? 0 : 1;
-  const reason = str(b.reason, 100, '이유', hidden === 1);
+  const reason = str(b.reason, 100, '이유');
+  if (findSensitive(reason).length) throw new HttpError(422, '이유에 넣을 수 없는 정보가 있습니다.');
+  const cur = await c.env.DB.prepare('SELECT tags FROM dailies WHERE id=? AND org_id=?').bind(c.req.param('id'), m.orgId).first<any>();
+  if (hidden && String(cur?.tags || '').includes('안전') && m.role !== 'owner') throw new HttpError(403, '안전 표시가 있는 일보는 소유자만 숨길 수 있습니다.');
   const r = await c.env.DB.prepare('UPDATE dailies SET hidden=?, updated_at=? WHERE id=? AND org_id=?').bind(hidden, nowIso(), c.req.param('id'), m.orgId).run();
   if (!r.meta.changes) throw new HttpError(404, '일보를 찾을 수 없습니다.');
   await audit(c.env, m.orgId, c.get('me').id, hidden ? 'daily.hide' : 'daily.unhide', c.req.param('id'), reason);
@@ -974,14 +983,17 @@ app.get('/api/overview', async (c) => {
     const sites = (await c.env.DB.prepare(`SELECT id, name FROM sites WHERE org_id=? AND state='active' ORDER BY name`).bind(o.id).all<any>()).results;
     const got = (await c.env.DB.prepare(`SELECT d.id, d.site_id, d.state, d.tags, d.raw, s.name AS site FROM dailies d JOIN sites s ON s.id=d.site_id WHERE d.org_id=? AND d.day=? AND d.hidden=0`).bind(o.id, today).all<any>()).results;
     const wrote = new Set(got.map((g: any) => g.site_id));
-    const signals = got.filter((g: any) => g.tags).map((g: any) => ({ id: g.id, site: g.site, tags: String(g.tags).split(',').filter(Boolean), preview: g.raw.split('\n').slice(-2).join(' / ').replace(/\[\d{2}:\d{2}\]\s*/g, '').slice(-160) }))
+    const signals = got.filter((g: any) => g.tags).map((g: any) => ({ id: g.id, site: g.site, tags: String(g.tags).split(',').filter(Boolean), preview: (() => { const ls = g.raw.split('\n'); const hot = ls.filter((l: string) => autoTags(l).includes('안전')); return (hot.length ? hot.slice(-2) : ls.slice(-2)).join(' / '); })().replace(/\[\d{2}:\d{2}\]\s*/g, '').slice(-160) }))
       .sort((a: any, b: any) => (b.tags.includes('안전') ? 1 : 0) - (a.tags.includes('안전') ? 1 : 0));
-    const decisions = (await c.env.DB.prepare(`SELECT id, title, due, detail FROM decisions WHERE org_id=? AND status='pending' ORDER BY CASE WHEN due='' THEN 1 ELSE 0 END, due, created_at LIMIT 10`).bind(o.id).all<any>()).results
-      .map((d: any) => ({ ...d, detail: d.detail.slice(0, 160) }));
-    const deadlines = (await c.env.DB.prepare(`SELECT id, due, title FROM deadlines WHERE org_id=? AND status='open' AND due<=? ORDER BY due LIMIT 10`).bind(o.id, addDays(today, 7)).all<any>()).results;
+    const decAll = (await c.env.DB.prepare(`SELECT id, title, due, detail, status FROM decisions WHERE org_id=? AND status IN ('pending','hold') ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, CASE WHEN due='' THEN 1 ELSE 0 END, due, created_at`).bind(o.id).all<any>()).results;
+    const decisions = decAll.slice(0, 20).map((d: any) => ({ ...d, detail: d.detail.slice(0, 160) }));
+    const dlAll = (await c.env.DB.prepare(`SELECT id, due, title FROM deadlines WHERE org_id=? AND status='open' AND due<=? ORDER BY due`).bind(o.id, addDays(today, 7)).all<any>()).results;
+    const overdue = dlAll.filter((d: any) => d.due < today);
+    const deadlines = [...dlAll.filter((d: any) => d.due >= today), ...overdue].slice(0, 20);
     const pending = (await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies WHERE org_id=? AND state='pending' AND hidden=0`).bind(o.id).first<any>()).n;
     out.push({ id: o.id, name: o.name, role: o.role, canDecide: o.role === 'owner', sites: sites.length, wrote: wrote.size,
-      missing: sites.filter((s: any) => !wrote.has(s.id)).map((s: any) => s.name), pending, signals, decisions, deadlines });
+      missing: sites.filter((s: any) => !wrote.has(s.id)).map((s: any) => s.name), pending, signals, decisions, deadlines,
+      decisionsTotal: decAll.length, deadlinesTotal: dlAll.length, overdue: overdue.length });
   }
   return c.json({ today, orgs: out });
 });

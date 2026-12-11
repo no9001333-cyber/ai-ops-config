@@ -138,7 +138,8 @@ describe('관리자 처리함', () => {
     expect(r.approved).toBe(1);
     expect(r.skipped).toEqual([mine]);
     expect((await w.call('POST', `/api/dailies/${danger}/hide`, { reason: 'x' })).status).toBe(403);
-    expect((await adm.call('POST', `/api/dailies/${danger}/hide`, { reason: '중복' })).status).toBe(200);
+    expect((await adm.call('POST', `/api/dailies/${danger}/hide`, { reason: '중복' })).status).toBe(403);
+    expect((await owner.call('POST', `/api/dailies/${danger}/hide`, { reason: '중복' })).status).toBe(200);
     expect((await adm.call('GET', '/api/inbox')).data.length).toBe(0);
   });
   it('기기 분실: 그 사람 로그인을 끊는다', async () => {
@@ -267,5 +268,35 @@ describe('링크 세션은 자기 로그인 링크로 묶임을 풀 수 없다',
     await adm.call('POST', '/api/auth/link', { invite: token });
     const me = (await adm.call('GET', '/api/me')).data;
     expect((await adm.call('POST', `/api/members/${me.me.id}/login-link`)).status).toBe(403);
+  });
+});
+
+import { autoTags, findSensitive } from '../src/sensitive';
+describe('3회차 보완: 표시·민감·고친 기록', () => {
+  it('고위험 문장은 안전, 부정·교육 문장은 표시 안 함', () => {
+    for (const t of ['맨홀 산소농도 17.4% 상태로 진입', '협착 사고 날 뻔', '개구부 덮개 없음 안전대 미착용', '석면 비산 우려', '용접 중 불티 튐', '가스 냄새 남', '작업자 열사병 증상으로 쓰러짐', '미끄러져 손목 다침'])
+      expect(autoTags(t), t).toContain('안전');
+    for (const t of ['안전사고 없음', '오늘 무사고', '위험성평가 실시', 'TBM 주제: 추락주의 교육', '자재 지연 없음'])
+      expect(autoTags(t), t).not.toContain(t.includes('지연') ? '요청' : '안전');
+    expect(autoTags('케이블 안 들어옴, 보내주세요')).toContain('요청');
+    expect(autoTags('우천으로 오후 작업 중단')).toEqual(['날씨']);
+  });
+  it('주민번호를 나눠 써도, 은행이 뒤에 와도, 일당은 ~원 도 막는다', () => {
+    expect(findSensitive('900101,1234567')).toContain('주민등록번호로 보이는 숫자');
+    expect(findSensitive('900101/1234567')).toContain('주민등록번호로 보이는 숫자');
+    expect(findSensitive('110-123-456789 신한으로')).toContain('계좌번호로 보이는 숫자');
+    expect(findSensitive('일당은 18만원')).toContain('급여 금액');
+    expect(findSensitive('고혈압 약 복용')).toContain('건강 정보');
+    expect(findSensitive('1202 1203 1204호 점검')).toEqual([]);
+  });
+  it('일보를 고치면 이전 원문이 남는다', async () => {
+    const { owner, s1 } = await setup();
+    const w = await invite(owner, 'w@co.kr', 'member', [s1]);
+    const id = (await w.call('POST', '/api/dailies', { siteId: s1, raw: '3층 추락 사고 병원 이송' })).data.id;
+    expect((await w.call('PATCH', `/api/dailies/${id}`, { raw: '특이사항 없음' })).status).toBe(200);
+    const d = (await owner.call('GET', `/api/dailies/${id}`)).data;
+    expect(d.tags).toContain('안전');
+    const rev = env.DB.prepare('SELECT raw FROM daily_revisions WHERE daily_id=?').bind(id);
+    expect((await rev.all()).results[0].raw).toContain('추락');
   });
 });
