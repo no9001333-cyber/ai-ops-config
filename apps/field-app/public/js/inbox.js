@@ -6,13 +6,17 @@ const REASONS = ['사진 필요', '인원 빠짐', '위치 불명확', '내일 �
 let ALL = false; // 관리자는 기본 '내 현장'(배정이 없으면 서버가 전체를 줌), 한 번 눌러 전체
 export async function viewInbox() {
   V.innerHTML = '<p class="empty">불러오는 중…</p>';
-  const rows = await api('GET', isAdmin() && !ALL ? '/api/inbox?mine=1' : '/api/inbox');
-  S.badge = rows.length; renderNav('inbox');
+  const qs = isAdmin() && !ALL ? '?mine=1' : '';
+  const [rows, cnt] = await Promise.all([api('GET', '/api/inbox' + qs), api('GET', '/api/inbox/count' + qs).catch(() => null)]);
+  const total = Math.max(cnt?.total ?? rows.length, rows.length);
+  S.badge = total; renderNav('inbox');
   const plain = rows.filter((r) => !r.tags.length);
-  V.innerHTML = `<div class="read"><div><b class="${rows.length ? 'hot' : ''}">${rows.length}</b><span>확인할 일보</span></div>
+  V.innerHTML = `<div class="read"><div><b class="${total ? 'hot' : ''}">${total}</b><span>확인할 일보</span></div>
       <div><b class="${rows.some((r) => r.tags.includes('안전')) ? 'hot' : ''}">${rows.filter((r) => r.tags.includes('안전')).length}</b><span>안전 표시</span></div>
       <div><b>${rows.filter((r) => r.tags.includes('요청')).length}</b><span>요청·부족</span></div></div>
     ${isAdmin() ? `<div class="chips"><button id="scope" aria-pressed="${ALL}">${ALL ? '회사 전체 보는 중 · 내 현장만' : '내 현장만 보는 중 · 회사 전체'}</button></div>` : ''}
+    ${total > rows.length ? `<p class="hint">최근 ${rows.length}건을 먼저 보여 줍니다(안전·요청 표시 먼저). 처리하면 나머지가 이어서 나옵니다.</p>` : ''}
+    ${cnt?.own ? `<p class="hint">내가 쓴 ${cnt.own}건은 소유자가 확인합니다(여기엔 안 나옴).</p>` : ''}
     ${plain.length > 1 ? `<div class="btns"><button class="go big" id="bulk">표시 없는 ${plain.length}건 한꺼번에 승인</button></div>` : ''}
     <div id="list">${rows.map(card).join('') || '<p class="empty">확인할 일보가 없습니다. 수고하셨습니다.</p>'}</div>`;
 
@@ -73,5 +77,5 @@ async function act(c, id, action, note = '') {
 }
 function gone(c, msg) {
   c.classList.add('done'); toast(msg);
-  setTimeout(() => { c.remove(); S.badge = Math.max(0, S.badge - 1); renderNav('inbox'); if (!document.querySelector('.card[data-id]')) $('#list').innerHTML = '<p class="empty">확인할 일보가 없습니다. 수고하셨습니다.</p>'; }, 250);
+  setTimeout(() => { c.remove(); S.badge = Math.max(0, S.badge - 1); renderNav('inbox'); if (!document.querySelector('.card[data-id]')) { if (S.badge > 0) viewInbox(); else $('#list').innerHTML = '<p class="empty">확인할 일보가 없습니다. 수고하셨습니다.</p>'; } }, 250);
 }

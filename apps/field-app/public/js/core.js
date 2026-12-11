@@ -102,7 +102,7 @@ export async function route() {
     // 이미 쓴 링크·이미 들어와 있는 회사 링크를 다시 누름 → 링크를 치우고 홈으로(막힌 화면·보안 알림 안 생기게)
     const inv = new URLSearchParams(location.search).get('invite');
     let p = null; try { p = await api('POST', '/api/auth/link/peek', { invite: inv }); } catch {}
-    if (!p || p.me?.member || p.me?.self) { store.set('invite', ''); history.replaceState(null, '', '/' + location.hash); }
+    if (!p || (p.me?.member && p.me?.inScope)) { store.set('invite', ''); history.replaceState(null, '', '/' + location.hash); }
     else { $('#nav').hidden = true; return (await load('login')).viewLogin(); }
   }
   if (!S.me || !S.org) {

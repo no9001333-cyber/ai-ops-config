@@ -729,4 +729,66 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
       expect(findSensitive(t), t).toEqual([]);
   });
 
+  it('18회차: 끊긴 회사 복구 링크 살림, 메일 로그인 분실폰 알림 지움, 카톡 뒤 합류 막음, 여러 회사 소유자 링크 막음, 처리함 전체 수', async () => {
+    const { owner, s1 } = await setup('A사');
+    const o2 = await new Client('boss5@co.kr').login();
+    await o2.call('POST', '/api/orgs', { name: 'C사' });
+    const k2 = (await o2.call('GET', '/api/kinds')).data[0];
+    const c1 = (await o2.call('POST', '/api/sites', { name: 'C현장', kindId: k2.id })).data.id;
+    // x: A 링크로 들어온 휴대폰 → 같은 폰에서 C 초대 열어 합류
+    const x = new Client('x18@co.kr');
+    const ia = await owner.call('POST', '/api/invites', { email: 'x18@co.kr', role: 'member', siteIds: [s1] });
+    expect((await x.call('POST', '/api/auth/link', { invite: new URL(ia.data.link).searchParams.get('invite') })).status).toBe(200);
+    const ic = await o2.call('POST', '/api/invites', { email: 'x18@co.kr', role: 'member', siteIds: [c1] });
+    const tc = new URL(ic.data.link).searchParams.get('invite');
+    const pk0 = (await x.call('POST', '/api/auth/link/peek', { invite: tc })).data;
+    expect(pk0.me.self).toBe(true); expect(pk0.me.inScope).toBe(false); // 화면이 링크를 버리지 않음
+    expect((await x.call('POST', '/api/auth/link', { invite: tc })).status).toBe(200);
+    // C 관리자가 로그인 끊기 → 재로그인 링크는 '필요한 링크'(범위 밖)
+    const xid = (await o2.call('GET', '/api/members')).data.members.find((m: any) => m.email === 'x18@co.kr').id;
+    const orgA = (await x.call('GET', '/api/me')).data.orgs.find((o: any) => o.name === 'A사').id;
+    await x.call('POST', '/api/me/org', { orgId: orgA }); // 살아 있는 폰은 A 화면
+    await o2.call('POST', `/api/members/${xid}/logout`);
+    const ll = await o2.call('POST', `/api/members/${xid}/login-link`);
+    const tl = new URL(ll.data.link).searchParams.get('invite');
+    const pk1 = (await x.call('POST', '/api/auth/link/peek', { invite: tl })).data;
+    expect(pk1.me.member).toBe(true); expect(pk1.me.inScope).toBe(false);
+    expect((await x.call('POST', '/api/auth/link', { invite: tl })).status).toBe(200);
+    // 메일 로그인 휴대폰(회사 묶임 없는 구독)도 로그인 끊기 때 구독 지움
+    const y = await invite(owner, 'y18@co.kr', 'member', [s1]);
+    await o2.call('POST', '/api/invites', { email: 'y18@co.kr', role: 'member', siteIds: [c1] }).then((r) => y.call('POST', '/api/auth/link', { invite: new URL(r.data.link).searchParams.get('invite') }));
+    const y2 = await new Client('y18@co.kr').login();
+    expect((await y2.call('POST', '/api/push/subscribe', { endpoint: 'https://fcm.googleapis.com/fcm/send/y18', keys: { p256dh: 'p', auth: 'a' } })).status).toBe(200);
+    const yid = (await o2.call('GET', '/api/members')).data.members.find((m: any) => m.email === 'y18@co.kr').id;
+    await o2.call('POST', `/api/members/${yid}/logout`);
+    expect((await env.DB.prepare('SELECT COUNT(*) AS n FROM push_subs WHERE user_id=?').bind(yid).first()).n).toBe(0);
+    // 이름 초대를 카톡에서 먼저 열어 새 계정이 생긴 뒤 사파리(다른 회사 로그인)에서 '내 계정으로 합류' → 거절, 지금 로그인 유지
+    const rn = await o2.call('POST', '/api/invites', { name: '레', role: 'member', siteIds: [c1] });
+    const tn = new URL(rn.data.link).searchParams.get('invite');
+    await new Client('kakao').call('POST', '/api/auth/link', { invite: tn });
+    const ban = await invite(owner, 'ban18@co.kr', 'member', [s1]);
+    expect((await ban.call('POST', '/api/auth/link/peek', { invite: tn })).data.used).toBe(true);
+    expect((await ban.call('POST', '/api/auth/link', { invite: tn, asMe: true })).status).toBe(409);
+    expect((await ban.call('GET', '/api/me')).data.me.email).toBe('ban18@co.kr');
+    // 여러 회사 소유자(회장)의 링크는 다른 공동 소유자도 못 만듦, 한 회사뿐인 공동 소유자는 됨
+    await owner.call('POST', '/api/invites', { email: 'boss5@co.kr', role: 'owner' }).then((r) => o2.call('POST', '/api/auth/link', { invite: new URL(r.data.link).searchParams.get('invite') }));
+    const bid = (await owner.call('GET', '/api/members')).data.members.find((m: any) => m.email === 'boss5@co.kr').id;
+    const oid = (await o2.call('GET', '/api/members')).data.members.find((m: any) => m.email === 'boss5@co.kr').id;
+    const coA = await new Client('co18@co.kr');
+    await owner.call('POST', '/api/invites', { email: 'co18@co.kr', role: 'owner' }).then((r) => coA.call('POST', '/api/auth/link', { invite: new URL(r.data.link).searchParams.get('invite') }));
+    expect((await coA.call('POST', `/api/members/${bid}/login-link`)).status).toBe(403);
+    expect(oid).toBe(bid);
+    // 처리함 전체 수
+    const cnt = (await owner.call('GET', '/api/inbox/count')).data;
+    expect(cnt.total).toBe((await owner.call('GET', '/api/inbox')).data.length);
+    for (const t of ['고객사 가는 길 목 뻐근해서 병원', '불러도 눈 안 뜸', '방송실 탄내 나고 연기, 불은 안 붙음', '넘어진 거 보고서에 넣지 말고 우리끼리 정리하자고 함', '작업차 사다리 고정끈 풀려 주행 중 사다리 떨어짐 다친 사람 없음'])
+      expect(autoTags(t), t).toContain('안전');
+    for (const t of ['응급실 가는 길 안내 추가', '쓰러진 화분 치우고 통신함 앞 통로 확보', '응급 구조대원 역할 오디션', '접속 작업 전 맨홀 환기 20분 산소 20.9% 기록'])
+      expect(autoTags(t), t).not.toContain('안전');
+    for (const t of ['현관 1‧2‧3‧4 누르면 열림', '현관 ⑴⑵⑶⑷', '통신실 번호 3\\9\\1\\7', 'MDF실 문 세븐 세븐 원 원', '통신실 열하나 스물셋', '공유기 관리자 PW iptime 9090', '공현 번호 4521* 입니다', '반장 원불교 교도', '보조 혈우병 있어서 칼 작업 빼줌', '기사 집행유예 기간이라 해외 출장 못 감', '일당 18만원 현금으로 줌'])
+      expect(findSensitive(t).length, t).toBeGreaterThan(0);
+    for (const t of ['스님이 하는 절 공사 아님 그냥 고객 집', '우울증 예방 교육 공지(개인 언급 없음)', '성당 리모델링 현장 갔다 와서 견적', '하나 둘 셋 넷 구령 맞춰 들어올림'])
+      expect(findSensitive(t), t).toEqual([]);
+  });
+
 });
