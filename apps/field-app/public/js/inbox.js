@@ -17,7 +17,7 @@ export async function viewInbox() {
   $('#bulk')?.addEventListener('click', async (e) => {
     const b = e.target;
     if (b.dataset.sure !== '1') { b.dataset.sure = '1'; b.textContent = `정말 ${plain.length}건 승인`; return; }
-    try { const r = await api('POST', '/api/review/bulk', { ids: plain.map((x) => x.id) }); toast(`${r.approved}건 승인했습니다.`); viewInbox(); } catch (er) { toast(er.message); }
+    try { const r = await api('POST', '/api/review/bulk', { ids: plain.map((x) => x.id), seen: Object.fromEntries(plain.map((x) => [x.id, x.updatedAt])) }); toast(`${r.approved}건 승인했습니다.`); viewInbox(); } catch (er) { toast(er.message); }
   });
 
   $('#list').addEventListener('click', async (e) => {

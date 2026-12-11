@@ -22,14 +22,14 @@ for (const line of txt.split('\n')) {
   if (m && cur) cur[m[1]] = m[2].replace(/^"|"$/g, '').trim();
 }
 const ORGS = {
-  holdings: { name: '세정그룹 홀딩스(데모)', sites: { plan: ['그룹 기획실', 'general'] } },
-  development: { name: '세정디벨로프먼트(데모)', sites: { biz: ['사업기획·투자', 'general'], inheo: ['칸CC 인허가', 'general'], am: ['자산운용·임대', 'general'] } },
+  holdings: { name: '세정그룹 홀딩스(데모)', sites: { plan: ['그룹 기획실', 'office'] } },
+  development: { name: '세정디벨로프먼트(데모)', sites: { biz: ['사업기획·투자', 'office'], inheo: ['칸CC 인허가', 'office'], am: ['자산운용·임대', 'office'] } },
   'e-and-c': { name: '세정건설(데모)', sites: { kan: ['칸 리조트 리모델링', 'remodel'], kancc: ['칸CC 코스 조성', 'golf'], airjoy: ['에어조이 리모델링', 'remodel'], tel: ['통신 공구(이엠 협력)', 'tel'], dc: ['데이터센터', 'dc'], as: ['시설 AS팀', 'as'] } },
-  communications: { name: '세정커뮤니케이션즈(데모)', sites: { brand: ['브랜드·광고', 'general'] } },
-  entertainment: { name: '세정엔터테인먼트(데모)', sites: { content: ['콘텐츠·행사', 'general'] } },
-  'ai-labs': { name: '세정AI랩스(데모)', sites: { ai: ['AI·데이터', 'general'] } },
+  communications: { name: '세정커뮤니케이션즈(데모)', sites: { brand: ['브랜드·광고', 'event'] } },
+  entertainment: { name: '세정엔터테인먼트(데모)', sites: { content: ['콘텐츠·행사', 'event'] } },
+  'ai-labs': { name: '세정AI랩스(데모)', sites: { ai: ['AI·데이터', 'office'] } },
 };
-const kindKey = { general: '일반', tel: '정보통신', remodel: '리모델링', dc: '데이터센터', golf: '골프장' };
+const kindKey = { general: '일반', tel: '정보통신', remodel: '리모델링', dc: '데이터센터', golf: '골프장', office: '사무', event: '행사' };
 ST.sejung ??= { orgs: {}, people: {} };
 for (const [ck, o] of Object.entries(ORGS)) {
   if (ST.sejung.orgs[ck]) continue;
@@ -54,7 +54,8 @@ function sitesFor(p) {
   if (/안전|품질|EHS|safety|quality|ehs|현장|onsite/.test(u)) pick.push(s.kan, s.kancc, s.tel, s.as);
   return pick.length ? [...new Set(pick)] : [s.kan];
 }
-const roleOf = (p) => ['ceo', 'bu', 'exec', 'cos'].includes(p.level) ? 'admin' : 'member';
+// 계열사 대표(level ceo)는 그 회사 소유자 = 자기 회사 안건을 직접 결정(2차), 본부장·임원은 관리자
+const roleOf = (p) => p.level === 'ceo' ? 'owner' : ['bu', 'exec', 'cos'].includes(p.level) ? 'admin' : 'member';
 for (const p of people) {
   if (p.level === 'chair') { ST.sejung.people[p.id] = { ...p, jar: CEO, org: 'holdings' }; continue; }
   if (ST.sejung.people[p.id]) continue;

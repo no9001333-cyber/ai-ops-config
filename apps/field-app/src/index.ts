@@ -200,7 +200,12 @@ app.patch('/api/me', async (c) => {
   const b = await body(c);
   const name = str(b.name, 40, '이름');
   if (findSensitive(name).length) throw new HttpError(422, '이름에 넣을 수 없는 정보가 있습니다.');
+  const old = c.get('me').name;
   await c.env.DB.prepare('UPDATE users SET name=? WHERE id=?').bind(name, c.get('me').id).run();
+  if (old !== name) { // 이름 바꿈은 회사마다 기록(작성자 동일성 증빙)
+    const os = (await c.env.DB.prepare(`SELECT org_id FROM members WHERE user_id=? AND status='active'`).bind(c.get('me').id).all<any>()).results;
+    for (const o of os) await audit(c.env, o.org_id, c.get('me').id, 'user.rename', c.get('me').id, `${old}→${name}`);
+  }
   return c.json({ ok: true });
 });
 
@@ -218,6 +223,7 @@ app.post('/api/orgs', async (c) => {
   const b = await body(c);
   if (c.get('scope')) throw new HttpError(403, '링크로 들어온 상태에서는 회사를 만들 수 없습니다.');
   const name = str(b.name, 60, '회사 이름');
+  if (findSensitive(name).length) throw new HttpError(422, '회사 이름에 넣을 수 없는 정보가 있습니다.');
   const me = c.get('me');
   const orgId = newId('o_');
   const t = nowIso();
@@ -495,7 +501,7 @@ async function rememberClient(c: C, orgId: string, clientId: unknown, target: st
 }
 /** 오늘(그날) 내 일보를 찾거나 만든다. 한 사람·한 현장·하루 = 일보 1건, 더 말하면 덧붙인다. */
 async function dayDaily(c: C, orgId: string, siteId: string, day: string, authorId: string) {
-  return c.env.DB.prepare(`SELECT * FROM dailies WHERE org_id=? AND site_id=? AND day=? AND author_id=? AND hidden=0 AND state!='approved' ORDER BY created_at DESC LIMIT 1`)
+  return c.env.DB.prepare(`SELECT * FROM dailies WHERE org_id=? AND site_id=? AND day=? AND author_id=? AND hidden=0 ORDER BY created_at DESC LIMIT 1`)
     .bind(orgId, siteId, day, authorId).first<any>();
 }
 async function saveDaily(c: C, siteId: string, day: string, text: string, tagsIn: unknown, summary: Record<string, string> = {}, missing: string[] = []) {
@@ -509,7 +515,9 @@ async function saveDaily(c: C, siteId: string, day: string, text: string, tagsIn
   const t = nowIso();
   const cur = await dayDaily(c, m.orgId, siteId, day, me.id);
   if (cur) {
-    const raw = (cur.raw ? cur.raw + '\n' : '') + (day === kstDay() ? `[${kstTime()}] ` : '') + text;
+    // 승인된 날에 덧붙이면 같은 일보에 이어 쓰고 다시 확인 대기로(하루 한 장 유지). 지난 날짜에 덧붙인 줄은 날짜·시각을 남긴다.
+    if (cur.state === 'approved') await c.env.DB.prepare('INSERT INTO daily_revisions (id,daily_id,raw,state,reviewed_at,saved_by,saved_at) VALUES (?,?,?,?,?,?,?)').bind(newId('r_'), cur.id, cur.raw, cur.state, cur.reviewed_at, me.id, t).run();
+    const raw = (cur.raw ? cur.raw + '\n' : '') + (day === kstDay() ? `[${kstTime()}] ` : `[${kstDay().slice(5)} ${kstTime()} 추가] `) + text;
     if (raw.length > 12000) throw bad('오늘 일보가 너무 깁니다. 관리자에게 문의해 주세요.');
     const tags = tagList([...String(cur.tags || '').split(',').filter(Boolean), ...(Array.isArray(tagsIn) ? tagsIn : [])], raw);
     await c.env.DB.prepare(`UPDATE dailies SET raw=?, tags=?, state='pending', updated_at=? WHERE id=?`).bind(raw, tags.join(','), t, cur.id).run();
@@ -630,10 +638,13 @@ app.post('/api/decisions/:id/decide', async (c) => {
   const comment = str(b.comment, 300, '이유', false);
   if (findSensitive(comment).length) throw new HttpError(422, '이유에 넣을 수 없는 정보가 있습니다.');
   const pending = status === 'pending';
+  const prev = await c.env.DB.prepare('SELECT d.status, d.decided_by, u.name FROM decisions d LEFT JOIN users u ON u.id=d.decided_by WHERE d.id=?').bind(c.req.param('id')).first<any>();
+  if (prev?.decided_by && prev.decided_by !== c.get('me').id && ['go', 'stop'].includes(prev.status) && b.override !== true)
+    throw new HttpError(409, `이미 ${prev.name || '다른 소유자'}님이 ${prev.status === 'go' ? 'Go' : 'Stop'}로 결정했습니다. 바꾸려면 한 번 더 누르세요.`, { decidedBy: prev.name, status: prev.status });
   const r = await c.env.DB.prepare('UPDATE decisions SET status=?, comment=?, decided_by=?, decided_at=? WHERE id=? AND org_id=?')
     .bind(status, pending ? '' : comment, pending ? null : c.get('me').id, pending ? null : nowIso(), c.req.param('id'), m.orgId).run();
   if (!r.meta.changes) throw new HttpError(404, '안건을 찾을 수 없습니다.');
-  await audit(c.env, m.orgId, c.get('me').id, `decision.${status}`, c.req.param('id'), comment);
+  await audit(c.env, m.orgId, c.get('me').id, `decision.${status}`, c.req.param('id'), `${prev?.status || ''}→${status} ${comment}`.trim());
   return c.json({ ok: true });
 });
 
@@ -703,8 +714,9 @@ app.post('/api/invites', async (c) => {
 // 기존 구성원에게 다시 로그인 링크(휴대폰 바꿈·로그아웃). 등급은 그대로.
 app.post('/api/members/:userId/login-link', async (c) => {
   const m = mem(c, 'admin');
-  if (c.get('scope')) throw new HttpError(403, '링크로 들어온 상태에서는 로그인 링크를 만들 수 없습니다.');
   const uid = c.req.param('userId');
+  // 링크로 들어온 관리자도 '다른 직원'의 재로그인 링크는 만들 수 있다(분실 복구). 자기 자신 링크는 범위 우회라 막음.
+  if (c.get('scope') && uid === c.get('me').id) throw new HttpError(403, '링크로 들어온 상태에서는 내 로그인 링크를 만들 수 없습니다.');
   const t = await c.env.DB.prepare(`SELECT m.role, u.email FROM members m JOIN users u ON u.id=m.user_id WHERE m.org_id=? AND m.user_id=? AND m.status='active'`).bind(m.orgId, uid).first<any>();
   if (!t) throw new HttpError(404, '구성원을 찾을 수 없습니다.');
   if (uid !== c.get('me').id && ROLE_RANK[t.role as Role] >= ROLE_RANK[m.role]) throw new HttpError(403, '같은 등급 이상에게는 링크를 만들 수 없습니다.');
@@ -722,14 +734,14 @@ app.patch('/api/members/:userId', async (c) => {
   const me = c.get('me');
   const uid = c.req.param('userId');
   const b = await body(c);
-  const target = await c.env.DB.prepare('SELECT role FROM members WHERE org_id=? AND user_id=?').bind(m.orgId, uid).first<any>();
+  const target = await c.env.DB.prepare('SELECT role, title FROM members WHERE org_id=? AND user_id=?').bind(m.orgId, uid).first<any>();
   if (!target) throw new HttpError(404, '구성원을 찾을 수 없습니다.');
   const role = (b.role ?? target.role) as Role;
   if (!['owner', 'admin', 'member', 'viewer'].includes(role)) throw bad('등급을 확인해 주세요.');
   if (m.role !== 'owner' && (target.role === 'owner' || target.role === 'admin' || role === 'owner' || role === 'admin')) throw new HttpError(403, '관리자·소유자 등급은 소유자만 바꿀 수 있습니다.');
   if (target.role === 'owner' && role !== 'owner') await ensureAnotherOwner(c, m.orgId, uid);
   await c.env.DB.prepare('UPDATE members SET role=?, title=? WHERE org_id=? AND user_id=?')
-    .bind(role, b.title !== undefined ? str(b.title, 30, '직함', false) : '', m.orgId, uid).run();
+    .bind(role, b.title !== undefined ? str(b.title, 30, '직함', false) : (target.title ?? ''), m.orgId, uid).run();
   await audit(c.env, m.orgId, me.id, 'member.role', uid, `${target.role}→${role}`);
   return c.json({ ok: true });
 });
@@ -743,7 +755,7 @@ async function ensureAnotherOwner(c: C, orgId: string, uid: string) {
 app.delete('/api/members/:userId', async (c) => {
   const m = mem(c, 'admin');
   const uid = c.req.param('userId');
-  const target = await c.env.DB.prepare('SELECT role FROM members WHERE org_id=? AND user_id=?').bind(m.orgId, uid).first<any>();
+  const target = await c.env.DB.prepare('SELECT role, title FROM members WHERE org_id=? AND user_id=?').bind(m.orgId, uid).first<any>();
   if (!target) throw new HttpError(404, '구성원을 찾을 수 없습니다.');
   if (m.role !== 'owner' && (target.role === 'owner' || target.role === 'admin')) throw new HttpError(403, '관리자·소유자는 소유자만 뺄 수 있습니다.');
   if (target.role === 'owner') await ensureAnotherOwner(c, m.orgId, uid);
@@ -946,7 +958,7 @@ app.get('/api/inbox', async (c) => {
   const me = c.get('me');
   const w = await approvableWhere(c, m);
   const q = c.req.query();
-  if (q.mine === '1' && w.admin) { w.cond = 'd.site_id IN (SELECT site_id FROM site_members WHERE user_id=?)'; w.args = [me.id]; }
+  if (q.mine === '1' && w.admin && (await c.env.DB.prepare('SELECT 1 FROM site_members sm JOIN sites s ON s.id=sm.site_id WHERE sm.user_id=? AND s.org_id=?').bind(me.id, m.orgId).first())) { w.cond = 'd.site_id IN (SELECT site_id FROM site_members WHERE user_id=?)'; w.args = [me.id]; } // 배정이 하나도 없으면 전체
   if (q.site) { w.cond += ' AND d.site_id=?'; w.args = [...w.args, q.site]; }
   const selfOk = m.role === 'owner' ? 1 : 0;
   const rows = (await c.env.DB.prepare(`SELECT d.id, d.day, d.raw, d.tags, d.state, d.updated_at, s.name AS site, s.id AS siteId, a.name AS author,
@@ -956,7 +968,7 @@ app.get('/api/inbox', async (c) => {
     WHERE d.org_id=? AND d.state='pending' AND d.hidden=0 AND (d.author_id!=? OR ?) AND ${w.cond}
     ORDER BY CASE WHEN d.tags LIKE '%안전%' THEN 0 WHEN d.tags!='' THEN 1 ELSE 2 END, d.day, d.updated_at LIMIT 200`)
     .bind(m.orgId, me.id, selfOk, ...w.args).all<any>()).results;
-  return c.json(rows.map((r) => ({ id: r.id, day: r.day, site: r.site, siteId: r.siteId, author: r.author, preview: r.raw.slice(0, 200), length: r.raw.length,
+  return c.json(rows.map((r) => ({ id: r.id, day: r.day, site: r.site, siteId: r.siteId, author: r.author, preview: (() => { const ls = r.raw.split('\n'); const hot = ls.filter((l: string) => autoTags(l).includes('안전')); return (hot.length ? [...hot, ...ls.filter((l: string) => !hot.includes(l))] : ls).join('\n').slice(0, 240); })(), length: r.raw.length,
     tags: String(r.tags || '').split(',').filter(Boolean), photos: r.photo_count, visits: r.visit_count, updatedAt: r.updated_at })));
 });
 
@@ -970,8 +982,10 @@ app.post('/api/review/bulk', async (c) => {
   const w = await approvableWhere(c, m);
   let ok = 0; const skipped: string[] = [];
   for (const id of ids) {
-    const d = await c.env.DB.prepare(`SELECT d.id, d.author_id FROM dailies d WHERE d.id=? AND d.org_id=? AND d.state='pending' AND d.hidden=0 AND ${w.cond}`).bind(id, m.orgId, ...w.args).first<any>();
-    if (!d || (d.author_id === me.id && m.role !== 'owner')) { skipped.push(id); continue; }
+    const d = await c.env.DB.prepare(`SELECT d.id, d.author_id, d.tags, d.updated_at FROM dailies d WHERE d.id=? AND d.org_id=? AND d.state='pending' AND d.hidden=0 AND ${w.cond}`).bind(id, m.orgId, ...w.args).first<any>();
+    // 안전 표시 일보는 한 건씩 읽고 승인. 불러온 뒤 내용이 바뀐 일보(seen 시각과 다름)도 건너뜀.
+    const seen = b.seen && typeof b.seen === 'object' ? b.seen[id] : undefined;
+    if (!d || (d.author_id === me.id && m.role !== 'owner') || String(d.tags || '').includes('안전') || (seen && seen !== d.updated_at)) { skipped.push(id); continue; }
     await c.env.DB.prepare(`UPDATE dailies SET state='approved', reviewer_id=?, review_note='', reviewed_at=?, updated_at=? WHERE id=?`).bind(me.id, nowIso(), nowIso(), id).run();
     await audit(c.env, m.orgId, me.id, 'daily.approve', id, '한꺼번에');
     ok++;
@@ -1004,11 +1018,14 @@ app.get('/api/overview', async (c) => {
   for (const o of orgs) {
     const sites = (await c.env.DB.prepare(`SELECT id, name FROM sites WHERE org_id=? AND state='active' ORDER BY name`).bind(o.id).all<any>()).results;
     const got = (await c.env.DB.prepare(`SELECT d.id, d.site_id, d.state, d.tags, d.raw, s.name AS site FROM dailies d JOIN sites s ON s.id=d.site_id WHERE d.org_id=? AND d.day=? AND d.hidden=0`).bind(o.id, today).all<any>()).results;
-    const wrote = new Set(got.map((g: any) => g.site_id));
+    const active = new Set(sites.map((s: any) => s.id));
+    const wrote = new Set(got.map((g: any) => g.site_id).filter((x: string) => active.has(x)));
     // 사람 단위: 진행 현장에 배정된 직원 중 오늘 안 쓴 사람(현장 하나에 여럿이면 현장 단위로는 안 보임)
-    const quiet = (await c.env.DB.prepare(`SELECT s.name AS site, u.name FROM site_members sm JOIN sites s ON s.id=sm.site_id JOIN users u ON u.id=sm.user_id
+    // 사람마다 한 번: 진행 현장에 배정된 직원 중 오늘 이 회사 어디에도 안 쓴 사람
+    const quiet = (await c.env.DB.prepare(`SELECT u.name, MIN(s.name) AS site FROM site_members sm JOIN sites s ON s.id=sm.site_id JOIN users u ON u.id=sm.user_id
         JOIN members mm ON mm.org_id=s.org_id AND mm.user_id=sm.user_id AND mm.status='active' AND mm.role='member'
-      WHERE s.org_id=? AND s.state='active' AND NOT EXISTS (SELECT 1 FROM dailies d WHERE d.site_id=s.id AND d.author_id=sm.user_id AND d.day=? AND d.hidden=0) ORDER BY s.name, u.name`).bind(o.id, today).all<any>()).results;
+      WHERE s.org_id=? AND s.state='active' AND NOT EXISTS (SELECT 1 FROM dailies d WHERE d.org_id=s.org_id AND d.author_id=sm.user_id AND d.day=? AND d.hidden=0)
+      GROUP BY u.id ORDER BY site, u.name`).bind(o.id, today).all<any>()).results;
     const signalsAll = got.filter((g: any) => g.tags).map((g: any) => ({ id: g.id, site: g.site, tags: String(g.tags).split(',').filter(Boolean), preview: (() => { const ls = g.raw.split('\n'); const hot = ls.filter((l: string) => autoTags(l).includes('안전')); return (hot.length ? hot.slice(-2) : ls.slice(-2)).join(' / '); })().replace(/\[\d{2}:\d{2}\]\s*/g, '').slice(-160) }))
       .sort((a: any, b: any) => (b.tags.includes('안전') ? 1 : 0) - (a.tags.includes('안전') ? 1 : 0));
     const signals = signalsAll.slice(0, 30);
@@ -1016,7 +1033,7 @@ app.get('/api/overview', async (c) => {
     const decisions = decAll.slice(0, 20).map((d: any) => ({ ...d, detail: d.detail.slice(0, 160) }));
     const dlAll = (await c.env.DB.prepare(`SELECT id, due, title FROM deadlines WHERE org_id=? AND status='open' AND due<=? ORDER BY due`).bind(o.id, addDays(today, 7)).all<any>()).results;
     const overdue = dlAll.filter((d: any) => d.due < today);
-    const deadlines = [...dlAll.filter((d: any) => d.due >= today), ...overdue].slice(0, 20);
+    const deadlines = [...overdue.slice(0, 10), ...dlAll.filter((d: any) => d.due >= today)].slice(0, 20); // 지난 마감이 먼저(잘리지 않게)
     const pending = (await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies WHERE org_id=? AND state='pending' AND hidden=0`).bind(o.id).first<any>()).n;
     out.push({ id: o.id, name: o.name, role: o.role, canDecide: o.role === 'owner', sites: sites.length, wrote: wrote.size,
       missing: sites.filter((s: any) => !wrote.has(s.id)).map((s: any) => s.name), pending, signals, decisions, deadlines,

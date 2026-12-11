@@ -364,4 +364,37 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
     expect(ov.quietPeople[0].startsWith('A현장')).toBe(true);
     expect(ov.quietTotal).toBe(1);
   });
+  it('4회차: 일정 밀림은 안전 아님, 아차·은폐·고정 안 됨은 안전', () => {
+    expect(autoTags('납품 다음주로 밀림')).not.toContain('안전');
+    expect(autoTags('관객 앞쪽 밀림 발생')).toContain('안전');
+    expect(autoTags('미끄러질 뻔 다친사람 없음')).toContain('안전');
+    expect(autoTags('산재 말고 공상 처리, 일보엔 안쓰기로')).toContain('안전');
+    expect(autoTags('누전차단기 떨어짐')).not.toContain('안전');
+    expect(autoTags('화재감시자 배치 OK')).not.toContain('안전');
+  });
+  it('4회차: 승인된 날 덧붙이면 같은 일보로 다시 대기, 대표 결정 덮어쓰기는 확인 필요', async () => {
+    const { owner, s1 } = await setup();
+    const w = await invite(owner, 'w@co.kr', 'member', [s1]);
+    const d = (await w.call('POST', '/api/dailies', { siteId: s1, raw: '배관' })).data.id;
+    await owner.call('POST', `/api/dailies/${d}/review`, { action: 'approve' });
+    const d2 = (await w.call('POST', '/api/dailies', { siteId: s1, raw: '오후 케이블' })).data;
+    expect(d2.id).toBe(d);
+    expect((await owner.call('GET', `/api/dailies/${d}`)).data.state).toBe('pending');
+    const ceo = await invite(owner, 'ceo2@co.kr', 'owner');
+    const q = (await owner.call('POST', '/api/decisions', { title: '장비 임차' })).data.id;
+    expect((await ceo.call('POST', `/api/decisions/${q}/decide`, { status: 'go' })).status).toBe(200);
+    expect((await owner.call('POST', `/api/decisions/${q}/decide`, { status: 'stop' })).status).toBe(409);
+    expect((await owner.call('POST', `/api/decisions/${q}/decide`, { status: 'stop', override: true })).status).toBe(200);
+  });
+  it('4회차: 링크로 들어온 관리자도 분실 직원 재로그인 링크를 만든다(자기 것은 막음), 한꺼번에 승인은 안전 건너뜀', async () => {
+    const { owner, s1 } = await setup();
+    const adm = await invite(owner, 'adm@co.kr', 'admin');
+    const w = await invite(owner, 'w@co.kr', 'member', [s1]);
+    const wid = (await w.call('GET', '/api/me')).data.me.id;
+    const aid = (await adm.call('GET', '/api/me')).data.me.id;
+    expect((await adm.call('POST', `/api/members/${wid}/login-link`)).status).toBe(200);
+    const a = (await w.call('POST', '/api/dailies', { siteId: s1, raw: '작업자 추락 병원 이송', day: kstDay() })).data.id;
+    const r = (await adm.call('POST', '/api/review/bulk', { ids: [a] })).data;
+    expect(r.approved).toBe(0);
+  });
 });

@@ -145,8 +145,8 @@ async function decideClick(e, ad) {
   const b = e.target.closest('button[data-a],button[data-undo]'); if (!b) return;
   try {
     if (b.dataset.undo) await api('POST', `/api/decisions/${b.dataset.undo}/decide`, { status: 'pending' });
-    else { const card = b.closest('.card'); await api('POST', `/api/decisions/${card.dataset.id}/decide`, { status: b.dataset.a, comment: card.querySelector('input').value }); toast(`${DEC[b.dataset.a]}로 기록했습니다.`); }
-  } catch (er) { toast(er.message); }
+    else { const card = b.closest('.card'); await api('POST', `/api/decisions/${card.dataset.id}/decide`, { status: b.dataset.a, comment: card.querySelector('input').value, override: b.dataset.ov === '1' }); toast(`${DEC[b.dataset.a]}로 기록했습니다.`); }
+  } catch (er) { toast(er.message); if (er.status === 409) { b.dataset.ov = '1'; return; } }
   viewDecide(ad);
 }
 

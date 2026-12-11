@@ -33,7 +33,7 @@ export async function viewOverview(focusId = '') {
   if (focusId) document.getElementById('q-' + focusId)?.scrollIntoView({ block: 'center' });
   V.querySelectorAll('.dec [data-a]').forEach((b) => b.addEventListener('click', async () => {
     const c = b.closest('[data-q]');
-    try { await api('POST', `/api/decisions/${c.dataset.q}/decide`, { status: b.dataset.a, comment: c.querySelector('[data-c]').value }); toast(`${b.textContent}(으)로 기록했습니다.`); viewOverview(); }
-    catch (e) { toast(e.message); }
+    try { await api('POST', `/api/decisions/${c.dataset.q}/decide`, { status: b.dataset.a, comment: c.querySelector('[data-c]').value, override: b.dataset.ov === '1' }); toast(`${b.textContent}(으)로 기록했습니다.`); viewOverview(); }
+    catch (e) { if (e.status === 409) b.dataset.ov = '1'; toast(e.message); }
   }));
 }
