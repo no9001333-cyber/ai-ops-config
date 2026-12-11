@@ -73,8 +73,8 @@ export async function summaryAlerts(env: Env) {
     const missing = sites.filter((s: any) => !wrote.has(s.id)).map((s: any) => s.name);
     // 대표 화면과 같은 기준: 확인 대기는 날짜 상관없이 전부, 결정은 대기+보류, 안전은 오늘 것+지난 날짜로 하루 안 올라온 것
     const pending = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies WHERE org_id=? AND state='pending' AND hidden=0`).bind(o.id).first<any>()).n;
-    const since = new Date(Date.now() - 864e5).toISOString();
-    const lateSafe = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies WHERE org_id=? AND day<? AND (created_at>=? OR (updated_at>=? AND state<>'approved')) AND hidden=0 AND tags LIKE '%안전%'`).bind(o.id, day, since, since).first<any>()).n;
+    const since = new Date(Date.now() - 3 * 864e5).toISOString();
+    const lateSafe = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies WHERE org_id=? AND day<? AND (created_at>=? OR updated_at>=? OR (state<>'approved' AND day>=?)) AND hidden=0 AND tags LIKE '%안전%'`).bind(o.id, day, since, since, addDays(day, -14)).first<any>()).n;
     const safety = got.filter((g: any) => String(g.tags).includes('안전')).length + lateSafe;
     const dec = await env.DB.prepare(`SELECT SUM(status='pending') AS n, SUM(status='hold') AS h FROM decisions WHERE org_id=? AND status IN ('pending','hold')`).bind(o.id).first<any>();
     const parts = [`일보 들어온 현장 ${wrote.size}/${sites.length}`];

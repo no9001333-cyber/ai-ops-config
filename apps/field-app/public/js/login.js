@@ -13,12 +13,13 @@ export function viewLogin() {
       <div class="login card"><h2>들어가기</h2><p class="meta" id="lw">회사에서 보낸 링크입니다. 한 번 들어오면 이 휴대폰에서는 계속 로그인되어 있습니다.</p>
       <form id="lf"><div id="lnb"><label for="ln">이름</label><input id="ln" autocomplete="name" placeholder="예: 홍길동" maxlength="40"></div>
       <div class="btns"><button class="main">들어가기</button></div></form><p id="msg" class="hint"></p></div>`;
-    api('POST', '/api/auth/link/peek', { invite }).then((p) => { if (kakao && (p.role === 'owner' || p.role === 'admin')) { $('#lf').hidden = true; $('#lw').innerHTML = '관리자 링크는 <b>한 번만</b> 쓸 수 있습니다. 위 [브라우저로 열기]를 눌러 사파리·크롬에서 들어가세요.'; return; } if (p.name) { $('#lnb').hidden = true; $('#lw').textContent = `${p.org} · ${p.name}님 자리입니다. [들어가기]만 누르세요.`; } else $('#lw').textContent = `${p.org}에서 보낸 링크입니다. 이름을 적고 들어가세요.`; }).catch(() => {});
-    $('#lf').addEventListener('submit', async (e) => {
-      e.preventDefault(); $('#msg').textContent = '확인 중…';
-      try { await api('POST', '/api/auth/link', { invite, name: $('#ln').value }); await done(); }
-      catch (er) { store.set('invite', ''); $('#msg').textContent = er.message; }
-    });
+    api('POST', '/api/auth/link/peek', { invite }).then((p) => { if (kakao && (p.role === 'owner' || p.role === 'admin')) { $('#lf').hidden = true; $('#lw').innerHTML = '관리자 링크는 <b>한 번만</b> 쓸 수 있습니다. 위 [브라우저로 열기]를 눌러 사파리·크롬에서 들어가세요.'; return; } if (p.me && p.nameOnly) { $('#lnb').hidden = true; $('#lw').innerHTML = `${esc(p.org)} · ${esc(p.name || '')} 자리 링크입니다. 이 휴대폰은 <b>${esc(p.me.name)}</b>님으로 로그인되어 있습니다.`; $('#lf').querySelector('.btns').innerHTML = `<button type="button" class="main" id="asme">내가 ${esc(p.name || '그 사람')}입니다(내 계정으로 합류)</button><button type="button" id="notme">다른 사람입니다</button>`; $('#asme').addEventListener('click', () => go(true)); $('#notme').addEventListener('click', () => { $('#msg').textContent = '이 링크는 받은 사람 휴대폰에서 열어야 합니다. 링크를 받은 사람에게 전달해 주세요.'; }); return; } if (p.name) { $('#lnb').hidden = true; $('#lw').textContent = `${p.org} · ${p.name}님 자리입니다. [들어가기]만 누르세요.`; } else $('#lw').textContent = `${p.org}에서 보낸 링크입니다. 이름을 적고 들어가세요.`; }).catch(() => {});
+    const go = async (asMe = false) => {
+      $('#msg').textContent = '확인 중…';
+      try { await api('POST', '/api/auth/link', { invite, name: $('#ln').value, asMe }); await done(); }
+      catch (er) { store.set('invite', ''); $('#msg').innerHTML = `${esc(er.message)}${S.me ? ' <a href="/">홈으로</a>' : ''}`; }
+    };
+    $('#lf').addEventListener('submit', (e) => { e.preventDefault(); go(false); });
     return;
   }
   if (setup) {

@@ -1,4 +1,4 @@
-import { $, esc, api, S, toast, route, renderNav, loadMe, logout, STATE, ROLE, V, store, mine } from './core.js';
+import { $, esc, api, S, toast, route, renderNav, loadMe, logout, STATE, ROLE, V, store, mine, outbox } from './core.js';
 import { pushState, pushOn, pushOff, PUSH_TEXT } from './push.js';
 
 // ───────── 일보 목록·상세 ─────────
@@ -69,8 +69,19 @@ export async function viewMe() {
     ${S.me.email.endsWith('@link.local') ? '<p class="meta">링크로 들어온 계정입니다. 로그아웃하거나 휴대폰을 바꾸면 관리자에게 새 링크를 받아야 합니다.</p>' : `<p class="meta">${esc(S.me.email)}</p>`}</div>
     ${S.orgs.length > 1 ? `<div class="card"><label for="og">회사 바꾸기</label><select id="og">${S.orgs.map((o) => `<option value="${esc(o.id)}" ${o.id === S.org.orgId ? 'selected' : ''}>${esc(o.name)} · ${ROLE[o.role]}</option>`).join('')}</select></div>` : ''}
     ${standalone ? '' : `<div class="card"><b>휴대폰 홈 화면에 설치</b><p class="meta">아이폰: 사파리 아래 공유 버튼 → "홈 화면에 추가". 안드로이드: 크롬 메뉴(⋮) → "앱 설치" 또는 "홈 화면에 추가". 설치하면 앱처럼 열리고, 연결이 끊겨도 일보를 보관했다가 보냅니다. 설치한 앱을 처음 열면 아래 [코드 받기]의 코드를 넣으세요(10분).</p><div class="btns"><button id="hof" class="small">코드 받기</button></div><p id="hoc" class="ok"></p>${S.install ? '<div class="btns"><button id="ins" class="main">지금 설치</button></div>' : ''}</div>`}
+    <div class="card note" id="fl" hidden></div>
     <div class="card"><b>휴대폰 알림</b><p class="meta" id="pst">확인 중…</p><div class="btns" id="pbt"></div></div>
     <div class="btns"><button id="lo" class="stop">로그아웃</button></div>`;
+  // 서버가 거절해 휴대폰에 남은 글(현장 종료 등): 복사해서 관리자에게, 다 보냈으면 지우기
+  outbox.all().then((all) => {
+    const bad = all.filter((x) => x.failed && x.kind !== 'photo');
+    if (!bad.length) return;
+    const text = bad.map((x) => { const p = x.payload || {}; return `[${p.day || ''}] ${p.raw || [p.place, p.body].filter(Boolean).join(' / ')}`; }).join('\n');
+    $('#fl').hidden = false;
+    $('#fl').innerHTML = `<b>보내지 못한 글 ${bad.length}건</b><p class="meta">${esc(bad[0].failed)} — 아래 [글 복사] 후 관리자에게 보내 주세요.</p><div class="btns"><button id="flc">글 복사</button><button id="fld" class="small">보냈음(지우기)</button></div>`;
+    $('#flc').addEventListener('click', async () => { try { if (navigator.share) await navigator.share({ text }); else { await navigator.clipboard.writeText(text); toast('복사했습니다.'); } } catch {} });
+    $('#fld').addEventListener('click', async () => { for (const x of bad) await outbox.del(x.id); viewMe(); });
+  });
   pushState().catch(() => 'unsupported').then((ps) => {
     $('#pst').textContent = PUSH_TEXT[ps];
     if (ps === 'ready') { $('#pbt').innerHTML = '<button class="main" id="pon">알림 켜기</button>'; $('#pon').addEventListener('click', async () => { try { await pushOn(); viewMe(); } catch (e) { toast(e.message); } }); }

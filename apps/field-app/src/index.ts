@@ -117,8 +117,7 @@ async function loginAs(c: C, email: string, name: unknown, invite?: unknown, via
     orgId = inv.org_id;
     // 링크만으로 들어온 세션은 그 회사 하나로 묶는다. 본인이 스스로 만든 로그인 링크만 예외.
     if (viaLink && inv.created_by !== user.id) scopeOrg = join?.join ? join.scope : inv.org_id;
-    // 회사 목록에 회사가 더해지면 이 사람의 회사 묶인 알림 구독에도 더한다(여러 회사 사고 알림이 다 오게)
-    if (join?.join) await c.env.DB.prepare(`UPDATE push_subs SET org_id=org_id || ',' || ? WHERE user_id=? AND org_id IS NOT NULL AND instr(',' || org_id || ',', ',' || ? || ',')=0`).bind(inv.org_id, user.id, inv.org_id).run();
+    // 알림 구독은 이 휴대폰이 다시 열릴 때 화면이 새 회사 목록으로 다시 등록한다(다른 휴대폰 구독엔 더하지 않음 — 분실폰 보호)
     await audit(c.env, orgId, user.id, viaLink ? 'auth.link' : 'member.join', user.id, inv.role);
   } else {
     const m = await c.env.DB.prepare(`SELECT org_id FROM members WHERE user_id=? AND status='active' ORDER BY created_at LIMIT 1`).bind(user.id).first<any>();
@@ -148,7 +147,11 @@ app.post('/api/auth/link/peek', async (c) => {
   const inv = await validInvite(c, str(b.invite, 100, '링크'));
   const o = await c.env.DB.prepare('SELECT name FROM orgs WHERE id=?').bind(inv.org_id).first<any>();
   const u = await c.env.DB.prepare('SELECT name FROM users WHERE email=?').bind(inv.email).first<any>();
-  return c.json({ org: o?.name || '', name: inv.name || u?.name || '', role: inv.role });
+  // 이 휴대폰에 이미 로그인한 사람(다른 회사 등): 화면이 '내 계정으로 합류' / '다른 사람(새로)'을 고르게
+  const sid = getCookie(c, COOKIE);
+  const ss = sid ? await c.env.DB.prepare('SELECT u.id, u.name, u.email FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id_hash=? AND s.expires_at>?').bind(await sha256(sid), nowIso()).first<any>() : null;
+  const member = ss ? !!(await c.env.DB.prepare(`SELECT 1 FROM members WHERE org_id=? AND user_id=? AND status='active'`).bind(inv.org_id, ss.id).first()) : false;
+  return c.json({ org: o?.name || '', orgId: inv.org_id, name: inv.name || u?.name || '', role: inv.role, me: ss ? { name: ss.name, member, self: ss.email === inv.email } : null, nameOnly: inv.email.endsWith('@link.local') });
 });
 
 app.post('/api/auth/handoff/redeem', async (c) => {
@@ -199,7 +202,7 @@ app.post('/api/auth/link', async (c) => {
   const inv = await validInvite(c, str(b.invite, 100, '링크'));
   // 이름만으로 만든 초대(이메일 없음)를 이미 로그인한 휴대폰에서 열면: 새 계정을 만들지 않고 그 사람이 이 회사에 합류한다(협력 반장이 두 회사 오가기)
   const sid = getCookie(c, COOKIE);
-  if (inv.email.endsWith('@link.local') && !inv.used_at && sid) {
+  if (b.asMe === true && inv.email.endsWith('@link.local') && !inv.used_at && sid) {
     const s = await c.env.DB.prepare('SELECT s.user_id, s.scope_org, s.expires_at, u.email FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id_hash=?').bind(await sha256(sid)).first<any>();
     const here = s && await c.env.DB.prepare(`SELECT status FROM members WHERE org_id=? AND user_id=?`).bind(inv.org_id, s.user_id).first<any>();
     if (s && Date.parse(s.expires_at) > Date.now() && !here && !(await c.env.DB.prepare('SELECT 1 FROM users WHERE email=?').bind(inv.email).first())) {
@@ -924,7 +927,8 @@ app.post('/api/members/:userId/login-link', async (c) => {
   if (c.get('scope') && uid === c.get('me').id) throw new HttpError(403, '링크로 들어온 상태에서는 내 로그인 링크를 만들 수 없습니다.');
   const t = await c.env.DB.prepare(`SELECT m.role, u.email FROM members m JOIN users u ON u.id=m.user_id WHERE m.org_id=? AND m.user_id=? AND m.status='active'`).bind(m.orgId, uid).first<any>();
   if (!t) throw new HttpError(404, '구성원을 찾을 수 없습니다.');
-  if (uid !== c.get('me').id && ROLE_RANK[t.role as Role] >= ROLE_RANK[m.role]) throw new HttpError(403, '같은 등급 이상에게는 링크를 만들 수 없습니다.');
+  // 소유자는 다른 공동 소유자의 재로그인 링크도 만들 수 있다(분실 복구, 당사자 알림). 관리자는 아래 등급에게만.
+  if (uid !== c.get('me').id && m.role !== 'owner' && ROLE_RANK[t.role as Role] >= ROLE_RANK[m.role]) throw new HttpError(403, '같은 등급 이상에게는 링크를 만들 수 없습니다.');
   const token = randomToken(24);
   await c.env.DB.prepare('INSERT INTO invites (token_hash,org_id,email,role,site_ids,created_by,expires_at) VALUES (?,?,?,?,?,?,?)')
     // 다른 사람용 링크는 하루만 유효 + 당사자에게 알림(관리자가 직원 행세하는 것 막기, 세정 베타)
@@ -1233,8 +1237,9 @@ app.get('/api/overview', async (c) => {
     const sites = (await c.env.DB.prepare(`SELECT id, name FROM sites WHERE org_id=? AND state='active' ORDER BY name`).bind(o.id).all<any>()).results;
     const got = (await c.env.DB.prepare(`SELECT d.id, d.site_id, d.state, d.tags, d.raw, d.updated_at, s.name AS site FROM dailies d JOIN sites s ON s.id=d.site_id WHERE d.org_id=? AND d.day=? AND d.hidden=0`).bind(o.id, today).all<any>()).results;
     // 지난 날짜로 오늘 올라온 안전 건도 대표 한 장에(날짜 보완·늦은 보고)
-    const since = new Date(Date.now() - 864e5).toISOString();
-    const lateWhere = `d.org_id=? AND d.day<? AND (d.created_at>=? OR (d.updated_at>=? AND d.state<>'approved')) AND d.hidden=0 AND d.tags LIKE '%안전%'`;
+    // 지난 사고: 사흘 안에 올라오거나 고친 것(금요일 저녁 사고가 월요일 한 장에 남게) + 2주 안 아직 승인 안 된 것
+    const since = new Date(Date.now() - 3 * 864e5).toISOString();
+    const lateWhere = `d.org_id=? AND d.day<? AND (d.created_at>=? OR d.updated_at>=? OR (d.state<>'approved' AND d.day>='${addDays(today, -14)}')) AND d.hidden=0 AND d.tags LIKE '%안전%'`;
     const late = (await c.env.DB.prepare(`SELECT d.id, d.site_id, d.state, d.tags, d.raw, d.day, d.updated_at, s.name || ' (' || substr(d.day,6) || ')' AS site FROM dailies d JOIN sites s ON s.id=d.site_id WHERE ${lateWhere} ORDER BY d.updated_at DESC LIMIT 60`).bind(o.id, today, since, since).all<any>()).results;
     const lateTotal = (await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies d WHERE ${lateWhere}`).bind(o.id, today, since, since).first<any>()).n;
     const active = new Set(sites.map((s: any) => s.id));
@@ -1332,8 +1337,9 @@ app.post('/api/members/:userId/logout', async (c) => {
   if (!others?.n) await c.env.DB.prepare('DELETE FROM push_subs WHERE user_id=?').bind(uid).run();
   else {
     // 다른 회사에도 있는 사람: 이 회사에 묶인 구독은 지우고, 전 회사 구독은 이 회사 알림만 끊는다
-    await c.env.DB.prepare('DELETE FROM push_subs WHERE user_id=? AND org_id=?').bind(uid, m.orgId).run();
-    await c.env.DB.prepare(`UPDATE push_subs SET org_id=trim(replace(',' || org_id || ',', ',' || ? || ',', ','), ',') WHERE user_id=? AND org_id IS NOT NULL AND instr(',' || org_id || ',', ',' || ? || ',')>0`).bind(m.orgId, uid, m.orgId).run();
+    // 이 회사 알림을 받던 휴대폰(분실폰일 수 있음)의 구독은 통째로 지운다 — 다른 회사 사고도 분실폰에 가지 않게.
+    // 로그인이 살아 있는 휴대폰은 앱을 열 때 화면이 남은 회사 목록으로 구독을 다시 등록한다.
+    await c.env.DB.prepare(`DELETE FROM push_subs WHERE user_id=? AND org_id IS NOT NULL AND instr(',' || org_id || ',', ',' || ? || ',')>0`).bind(uid, m.orgId).run();
     await c.env.DB.prepare(`UPDATE push_subs SET skip_orgs=CASE WHEN skip_orgs='' THEN ? ELSE skip_orgs || ',' || ? END WHERE user_id=? AND org_id IS NULL AND instr(',' || skip_orgs || ',', ',' || ? || ',')=0`).bind(m.orgId, m.orgId, uid, m.orgId).run();
   }
   await audit(c.env, m.orgId, c.get('me').id, 'member.logout', uid, `${r.meta.changes}개`);

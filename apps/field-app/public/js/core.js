@@ -45,6 +45,18 @@ export async function loadMe() {
   try { const d = await api('GET', '/api/me'); S.me = d.me; if (d.me) store.set('lastUser', d.me.id); S.org = d.org; S.orgs = d.orgs; S.ai = d.aiEnabled; document.title = d.appName; $('#appTitle').textContent = d.appName; }
   catch (e) { S.me = null; if (e.status !== 401) throw e; }
   if (S.org) S.sites = await api('GET', '/api/sites');
+  if (S.me) resyncPush();
+}
+// 이 휴대폰에 알림이 켜져 있으면 지금 로그인 범위(회사 목록)로 다시 등록한다(회사 합류·로그인 끊기 뒤에도 맞게)
+let pushSynced = '';
+async function resyncPush() {
+  try {
+    if (!('serviceWorker' in navigator) || !('Notification' in window) || Notification.permission !== 'granted') return;
+    const sub = await (await navigator.serviceWorker.getRegistration())?.pushManager?.getSubscription();
+    const key = sub && `${S.me.id}|${S.orgs.map((o) => o.id || o.orgId).join(',')}`;
+    if (!sub || pushSynced === key) return;
+    const j = sub.toJSON(); await api('POST', '/api/push/subscribe', { endpoint: j.endpoint, keys: j.keys }); pushSynced = key;
+  } catch {}
 }
 
 // ───────── 아래 탭: 역할마다 필요한 것만 ─────────
@@ -86,7 +98,13 @@ const load = (name) => (mod[name] ||= import(`./${name}.js`));
 export async function route() {
   window.scrollTo(0, 0);
   // 이미 로그인한 휴대폰에서 다른 회사 초대 링크를 열었을 때: 링크를 버리지 않고 들어가기 화면으로(그 회사가 더해짐)
-  if (S.me && new URLSearchParams(location.search).get('invite')) { $('#nav').hidden = true; return (await load('login')).viewLogin(); }
+  if (S.me && new URLSearchParams(location.search).get('invite')) {
+    // 이미 쓴 링크·이미 들어와 있는 회사 링크를 다시 누름 → 링크를 치우고 홈으로(막힌 화면·보안 알림 안 생기게)
+    const inv = new URLSearchParams(location.search).get('invite');
+    let p = null; try { p = await api('POST', '/api/auth/link/peek', { invite: inv }); } catch {}
+    if (!p || p.me?.member || p.me?.self) { store.set('invite', ''); history.replaceState(null, '', '/' + location.hash); }
+    else { $('#nav').hidden = true; return (await load('login')).viewLogin(); }
+  }
   if (!S.me || !S.org) {
     $('#nav').hidden = true; $('#orgBtn').hidden = true;
     const m = await load('login');
@@ -151,6 +169,8 @@ export const outbox = {
   async all() { try { const all = await tx('readonly', (s) => s.getAll()); return all.filter((x) => x.userId === S.me?.id).sort((a, b) => a.at - b.at); } catch { return []; } },
   async count() { return (await this.all()).length; },
   async del(id) { await tx('readwrite', (s) => s.delete(id)); },
+  // 서버가 거절한 글(현장 종료·권한 바뀜 등)은 지우지 않고 표시만 — 사고 글이 사라지지 않게
+  async mark(id, why) { const all = await tx('readonly', (s) => s.getAll()); const x = all.find((y) => y.id === id); if (x) await tx('readwrite', (s) => s.put({ ...x, failed: why || '거절됨' })); },
   // 로그인이 끊긴 뒤(회사에서 빠짐 등)에도 그 사람이 보관해 둔 글을 볼 수 있게
   async ofUser(userId) { try { const all = await tx('readonly', (s) => s.getAll()); return all.filter((x) => x.userId === userId && x.kind !== 'photo').sort((a, b) => a.at - b.at); } catch { return []; } },
   async clearUser(userId) { try { const all = await tx('readonly', (s) => s.getAll()); await tx('readwrite', (s) => { for (const x of all) if (x.userId === userId) s.delete(x.id); }); } catch {} },
@@ -162,12 +182,12 @@ export async function flushOutbox() {
   let sent = 0;
   try {
     for (const it of await outbox.all()) {
-      if (it.orgId !== S.org.orgId) continue;
+      if (it.orgId !== S.org.orgId || it.failed) continue;
       try {
         if (it.kind === 'photo') { const f = new FormData(); for (const [k, v] of Object.entries(it.fields)) f.set(k, v); f.set('file', it.blob, 'photo.jpg'); await api('POST', '/api/photos', f); }
         else await api('POST', it.kind === 'visit' ? '/api/visits' : '/api/dailies', it.payload);
         await outbox.del(it.id); sent++;
-      } catch (e) { if (e.status === 0 || e.status === 401 || e.status === 429 || e.status >= 500) break; /* 로그인 끊김·서버 오류는 지우지 않고 다음에 다시 */ await outbox.del(it.id); toast(`보관한 1건을 보내지 못했습니다: ${e.message}`); }
+      } catch (e) { if (e.status === 0 || e.status === 401 || e.status === 429 || e.status >= 500) break; /* 로그인 끊김·서버 오류는 지우지 않고 다음에 다시 */ await outbox.mark(it.id, e.message); toast(`보관한 1건을 보내지 못했습니다: ${e.message} 글은 휴대폰에 남겨 두었습니다(내 정보 → 보내지 못한 글).`); }
     }
   } finally { flushing = false; }
   if (sent) toast(`보관해 둔 ${sent}건을 보냈습니다.`);
