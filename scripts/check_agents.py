@@ -93,10 +93,11 @@ def main():
     for x in lj["laws"]:
         if x["시행"] not in md or x["법령"] not in md:
             errors.append(f"법규기준집.md가 JSON과 다름: {x['법령']} (make_law_index.py 다시 실행)")
-    if not (ROOT / "rules" / "에이전트_운영규범.md").exists():
-        errors.append("rules/에이전트_운영규범.md 없음")
+    for doc in ("에이전트_운영규범.md", "운영세칙.md"):
+        if not (ROOT / "rules" / doc).exists():
+            errors.append(f"rules/{doc} 없음")
     common = (DIR / "00-공통규칙.md").read_text(encoding="utf-8")
-    for ref in ("에이전트_운영규범.md", "법규기준집.md"):
+    for ref in ("에이전트_운영규범.md", "운영세칙.md", "법규기준집.md"):
         if ref not in common:
             errors.append(f"공통 규칙에 {ref} 참조 없음")
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """조직도(AI 에이전트 + 사람) HTML 생성: python3 scripts/make_org_chart.py <출력.html>
-원천: agents/registry.json, rules/조직_사람.json. 에이전트 목록이 바뀔 때마다 다시 만듭니다(운영규범 12장)."""
+원천: agents/registry.json, rules/조직_사람.json. 에이전트 목록이 바뀔 때마다 다시 만듭니다(운영세칙 3)."""
 import datetime, html, json, pathlib, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
