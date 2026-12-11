@@ -67,8 +67,8 @@ def main():
         if "00-공통규칙.md" not in text:
             errors.append(f"{p.name}: 공통 규칙 참조 없음")
 
-    if len(files) != 6:
-        errors.append(f"기획 AI 지시서는 6개여야 함(현재 {len(files)})")
+    if len(files) != 8:
+        errors.append(f"기획 AI 지시서는 8개여야 함(현재 {len(files)})")
 
     reg = json.loads((ROOT / "agents" / "registry.json").read_text(encoding="utf-8"))
     for row in reg["rows"]:
