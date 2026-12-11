@@ -333,4 +333,35 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
     expect((await adm.call('GET', '/api/inbox')).data.length).toBe(1);
     expect((await adm.call('GET', '/api/inbox?mine=1')).data.length).toBe(0);
   });
+  it('열람자는 배정된 현장만 본다', async () => {
+    const { owner, s1, sa } = await setup();
+    const w = await invite(owner, 'w@co.kr', 'member', [s1, sa]);
+    await w.call('POST', '/api/dailies', { siteId: s1, raw: '배관' });
+    await w.call('POST', '/api/dailies', { siteId: sa, raw: '방문' });
+    const v = await invite(owner, 'v@co.kr', 'viewer', [s1]);
+    expect((await v.call('GET', '/api/sites')).data.map((s: any) => s.id)).toEqual([s1]);
+    expect((await v.call('GET', '/api/dailies')).data.every((d: any) => d.siteId === s1)).toBe(true);
+    const none = await invite(owner, 'v2@co.kr', 'viewer');
+    expect((await none.call('GET', '/api/dailies')).data.length).toBe(0);
+  });
+  it('현장 이름·양식·빠진 항목에도 민감 정보를 막는다', async () => {
+    const { owner, s1 } = await setup();
+    const kinds = (await owner.call('GET', '/api/kinds')).data;
+    expect((await owner.call('POST', '/api/sites', { name: '홍길동 900101-1234567', kindId: kinds[0].id })).status).toBe(422);
+    expect((await owner.call('POST', '/api/kinds', { name: '양식', items: ['계좌 110-123-456789'] })).status).toBe(422);
+    expect((await owner.call('POST', '/api/dailies', { siteId: s1, raw: '배관', missing: ['비밀번호: abcd1234'] })).status).toBe(422);
+  });
+  it('남에게 만든 로그인 링크는 하루만, 기록에 남는다 / 대표 화면에 안 쓴 사람', async () => {
+    const { owner, s1 } = await setup();
+    const w = await invite(owner, 'w@co.kr', 'member', [s1]);
+    await invite(owner, 'w2@co.kr', 'member', [s1]);
+    await w.call('POST', '/api/dailies', { siteId: s1, raw: '배관' });
+    const wid = (await w.call('GET', '/api/me')).data.me.id;
+    expect((await owner.call('POST', `/api/members/${wid}/login-link`)).status).toBe(200);
+    const row = await env.DB.prepare(`SELECT expires_at FROM invites WHERE email='w@co.kr' AND site_ids='[]'`).first();
+    expect(Date.parse(row.expires_at) - Date.now()).toBeLessThan(864e5 + 6e4);
+    const ov = (await owner.call('GET', '/api/overview')).data.orgs[0];
+    expect(ov.quietPeople[0].startsWith('A현장')).toBe(true);
+    expect(ov.quietTotal).toBe(1);
+  });
 });

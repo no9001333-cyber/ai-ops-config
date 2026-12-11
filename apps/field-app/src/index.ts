@@ -242,7 +242,7 @@ async function siteAccess(c: C, siteId: string) {
   const sm = await c.env.DB.prepare('SELECT can_approve FROM site_members WHERE site_id=? AND user_id=?').bind(siteId, c.get('me').id).first<any>();
   const assigned = !!sm;
   // 직원은 배정된 현장만(배정이 없으면 아무도 못 봄 — 처음부터 닫힘)
-  const canSee = admin || m.role === 'viewer' || assigned;
+  const canSee = admin || assigned; // 열람자도 배정된 현장만(세정 베타: 열람자 전체 노출)
   const canWrite = site.state !== 'closed' && (admin || (m.role === 'member' && assigned));
   const canApprove = admin || !!sm?.can_approve;
   return { site, canSee, canWrite, canApprove };
@@ -254,7 +254,7 @@ app.get('/api/board', async (c) => {
   const me = c.get('me');
   const today = kstDay();
   const admin = ROLE_RANK[m.role] >= ROLE_RANK.admin;
-  const seeAll = admin || m.role === 'viewer';
+  const seeAll = admin;
   const siteFilter = seeAll ? '' : 'AND s.id IN (SELECT site_id FROM site_members WHERE user_id=?)';
   const sargs = seeAll ? [] : [me.id];
   const deadlines = (await c.env.DB.prepare(`SELECT * FROM deadlines WHERE org_id=? AND status='open' AND due<=? ORDER BY due LIMIT 20`).bind(m.orgId, addDays(today, 7)).all<any>()).results;
@@ -287,7 +287,9 @@ function kindFields(b: Record<string, any>) {
   if (items.length < 1 || items.length > 15) throw bad('정리 항목은 1~15개로 정해 주세요.');
   if (new Set(items).size !== items.length) throw bad('정리 항목 이름이 겹칩니다.');
   if (checks.length > 10) throw bad('꼭 확인할 것은 10개까지입니다.');
-  return { name: str(b.name, 40, '양식 이름'), items, checks, guide: str(b.guide, 300, '정리 기준', false), mode: ['as', 'office'].includes(b.mode) ? b.mode : 'daily' };
+  const name = str(b.name, 40, '양식 이름'); const guide = str(b.guide, 300, '정리 기준', false);
+  if (findSensitive(name, guide, ...items, ...checks).length) throw new HttpError(422, '양식에 넣을 수 없는 정보가 있습니다.');
+  return { name, items, checks, guide, mode: ['as', 'office'].includes(b.mode) ? b.mode : 'daily' };
 }
 
 app.post('/api/kinds', async (c) => {
@@ -321,7 +323,7 @@ app.get('/api/sites', async (c) => {
     FROM sites s JOIN kinds k ON k.id=s.kind_id WHERE s.org_id=? ORDER BY CASE s.state WHEN 'active' THEN 0 WHEN 'planned' THEN 1 ELSE 2 END, s.name`)
     .bind(me.id, me.id, m.orgId).all<any>()).results;
   const out = rows.map((s) => {
-    const canSee = admin || m.role === 'viewer' || s.mine > 0;
+    const canSee = admin || s.mine > 0;
     return {
       id: s.id, name: s.name, biz: s.biz, state: s.state, kindId: s.kind_id, kindName: s.kind_name,
       items: parseJson(s.items, []), checks: parseJson(s.checks, []),
@@ -336,6 +338,7 @@ app.post('/api/sites', async (c) => {
   const m = mem(c, 'admin');
   const b = await body(c);
   const name = str(b.name, 60, '현장 이름');
+  if (findSensitive(name, b.biz).length) throw new HttpError(422, '현장 이름·사업에 넣을 수 없는 정보가 있습니다.');
   const kind = await c.env.DB.prepare('SELECT id FROM kinds WHERE id=? AND org_id=?').bind(String(b.kindId || ''), m.orgId).first();
   if (!kind) throw bad('현장 유형을 골라 주세요.');
   const state = ['planned', 'active', 'closed'].includes(b.state) ? b.state : 'active';
@@ -359,6 +362,7 @@ app.patch('/api/sites/:id', async (c) => {
     kindId = b.kindId;
   }
   const biz = b.biz !== undefined ? str(b.biz, 40, '사업', false) : site.biz;
+  if (findSensitive(name, biz).length) throw new HttpError(422, '현장 이름·사업에 넣을 수 없는 정보가 있습니다.');
   await c.env.DB.prepare('UPDATE sites SET name=?, state=?, kind_id=?, biz=? WHERE id=?').bind(name, state, kindId, biz, site.id).run();
   await audit(c.env, m.orgId, c.get('me').id, 'site.update', site.id, `${name} ${state}`);
   return c.json({ ok: true });
@@ -412,7 +416,7 @@ const DAILY_SELECT = `SELECT d.*, s.name AS site_name, a.name AS author_name, r.
 app.get('/api/dailies', async (c) => {
   const m = mem(c);
   const me = c.get('me');
-  const admin = ROLE_RANK[m.role] >= ROLE_RANK.admin || m.role === 'viewer';
+  const admin = ROLE_RANK[m.role] >= ROLE_RANK.admin;
   const q = c.req.query();
   const where = ['d.org_id=?'];
   const args: unknown[] = [m.orgId];
@@ -437,7 +441,7 @@ function dailyFields(b: Record<string, any>, items: string[]) {
   const src = b.summary && typeof b.summary === 'object' ? b.summary : {};
   for (const it of items) if (typeof src[it] === 'string' && src[it].trim()) summary[it] = src[it].trim().slice(0, 1000);
   const missing = (Array.isArray(b.missing) ? b.missing : []).filter((x: unknown) => typeof x === 'string').slice(0, 10) as string[];
-  const hit = findSensitive(raw, ...Object.values(summary));
+  const hit = findSensitive(raw, ...Object.values(summary), ...missing);
   if (hit.length) throw new HttpError(422, `넣을 수 없는 정보가 있어 저장하지 않았습니다: ${hit.join(', ')}`, { sensitive: hit });
   return { raw, summary, missing };
 }
@@ -500,7 +504,7 @@ async function saveDaily(c: C, siteId: string, day: string, text: string, tagsIn
   const acc = await siteAccess(c, siteId);
   if (!acc.canWrite) throw new HttpError(403, '이 현장에 일보를 쓸 권한이 없습니다.');
   checkDay(day);
-  const hit = findSensitive(text, ...Object.values(summary));
+  const hit = findSensitive(text, ...Object.values(summary), ...missing);
   if (hit.length) throw new HttpError(422, `넣을 수 없는 정보가 있어 저장하지 않았습니다: ${hit.join(', ')}`, { sensitive: hit });
   const t = nowIso();
   const cur = await dayDaily(c, m.orgId, siteId, day, me.id);
@@ -706,8 +710,10 @@ app.post('/api/members/:userId/login-link', async (c) => {
   if (uid !== c.get('me').id && ROLE_RANK[t.role as Role] >= ROLE_RANK[m.role]) throw new HttpError(403, '같은 등급 이상에게는 링크를 만들 수 없습니다.');
   const token = randomToken(24);
   await c.env.DB.prepare('INSERT INTO invites (token_hash,org_id,email,role,site_ids,created_by,expires_at) VALUES (?,?,?,?,?,?,?)')
-    .bind(await sha256(token), m.orgId, t.email, t.role, '[]', c.get('me').id, new Date(Date.now() + 7 * 864e5).toISOString()).run();
-  await audit(c.env, m.orgId, c.get('me').id, 'member.link', t.email);
+    // 다른 사람용 링크는 하루만 유효 + 당사자에게 알림(관리자가 직원 행세하는 것 막기, 세정 베타)
+    .bind(await sha256(token), m.orgId, t.email, t.role, '[]', c.get('me').id, new Date(Date.now() + (uid === c.get('me').id ? 7 : 1) * 864e5).toISOString()).run();
+  await audit(c.env, m.orgId, c.get('me').id, 'member.link', t.email, uid === c.get('me').id ? 'self' : 'for-other');
+  if (uid !== c.get('me').id) await later(c, notify(c.env, m.orgId, [], { title: '[보안] 내 로그인 링크가 만들어졌습니다', body: `${c.get('me').name || '관리자'}님이 내 계정 로그인 링크를 만들었습니다. 본인이 요청하지 않았다면 소유자에게 알려 주세요.`, url: '/#home', tag: 'link-' + uid, urgent: true }, 'test', `link:${uid}:${Date.now()}`, uid));
   return c.json({ ok: true, link: `${new URL(c.req.url).origin}/?invite=${token}` });
 });
 
@@ -999,8 +1005,13 @@ app.get('/api/overview', async (c) => {
     const sites = (await c.env.DB.prepare(`SELECT id, name FROM sites WHERE org_id=? AND state='active' ORDER BY name`).bind(o.id).all<any>()).results;
     const got = (await c.env.DB.prepare(`SELECT d.id, d.site_id, d.state, d.tags, d.raw, s.name AS site FROM dailies d JOIN sites s ON s.id=d.site_id WHERE d.org_id=? AND d.day=? AND d.hidden=0`).bind(o.id, today).all<any>()).results;
     const wrote = new Set(got.map((g: any) => g.site_id));
-    const signals = got.filter((g: any) => g.tags).map((g: any) => ({ id: g.id, site: g.site, tags: String(g.tags).split(',').filter(Boolean), preview: (() => { const ls = g.raw.split('\n'); const hot = ls.filter((l: string) => autoTags(l).includes('안전')); return (hot.length ? hot.slice(-2) : ls.slice(-2)).join(' / '); })().replace(/\[\d{2}:\d{2}\]\s*/g, '').slice(-160) }))
+    // 사람 단위: 진행 현장에 배정된 직원 중 오늘 안 쓴 사람(현장 하나에 여럿이면 현장 단위로는 안 보임)
+    const quiet = (await c.env.DB.prepare(`SELECT s.name AS site, u.name FROM site_members sm JOIN sites s ON s.id=sm.site_id JOIN users u ON u.id=sm.user_id
+        JOIN members mm ON mm.org_id=s.org_id AND mm.user_id=sm.user_id AND mm.status='active' AND mm.role='member'
+      WHERE s.org_id=? AND s.state='active' AND NOT EXISTS (SELECT 1 FROM dailies d WHERE d.site_id=s.id AND d.author_id=sm.user_id AND d.day=? AND d.hidden=0) ORDER BY s.name, u.name`).bind(o.id, today).all<any>()).results;
+    const signalsAll = got.filter((g: any) => g.tags).map((g: any) => ({ id: g.id, site: g.site, tags: String(g.tags).split(',').filter(Boolean), preview: (() => { const ls = g.raw.split('\n'); const hot = ls.filter((l: string) => autoTags(l).includes('안전')); return (hot.length ? hot.slice(-2) : ls.slice(-2)).join(' / '); })().replace(/\[\d{2}:\d{2}\]\s*/g, '').slice(-160) }))
       .sort((a: any, b: any) => (b.tags.includes('안전') ? 1 : 0) - (a.tags.includes('안전') ? 1 : 0));
+    const signals = signalsAll.slice(0, 30);
     const decAll = (await c.env.DB.prepare(`SELECT id, title, due, detail, status FROM decisions WHERE org_id=? AND status IN ('pending','hold') ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, CASE WHEN due='' THEN 1 ELSE 0 END, due, created_at`).bind(o.id).all<any>()).results;
     const decisions = decAll.slice(0, 20).map((d: any) => ({ ...d, detail: d.detail.slice(0, 160) }));
     const dlAll = (await c.env.DB.prepare(`SELECT id, due, title FROM deadlines WHERE org_id=? AND status='open' AND due<=? ORDER BY due`).bind(o.id, addDays(today, 7)).all<any>()).results;
@@ -1009,7 +1020,8 @@ app.get('/api/overview', async (c) => {
     const pending = (await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies WHERE org_id=? AND state='pending' AND hidden=0`).bind(o.id).first<any>()).n;
     out.push({ id: o.id, name: o.name, role: o.role, canDecide: o.role === 'owner', sites: sites.length, wrote: wrote.size,
       missing: sites.filter((s: any) => !wrote.has(s.id)).map((s: any) => s.name), pending, signals, decisions, deadlines,
-      decisionsTotal: decAll.length, deadlinesTotal: dlAll.length, overdue: overdue.length });
+      decisionsTotal: decAll.length, deadlinesTotal: dlAll.length, overdue: overdue.length,
+      signalsTotal: signalsAll.length, quietPeople: quiet.slice(0, 30).map((q: any) => `${q.site} ${q.name}`), quietTotal: quiet.length });
   }
   return c.json({ today, orgs: out });
 });
