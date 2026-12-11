@@ -7,7 +7,7 @@ import {
 import { findSensitive, autoTags } from './sensitive';
 import { notify, scheduled } from './alerts';
 import { DEFAULT_KINDS } from './templates';
-import { tidyDaily } from './ai';
+import { tidyDaily, classifySafety } from './ai';
 import { sendMail } from './mail';
 
 const app = new Hono<{ Bindings: Env; Variables: Vars }>();
@@ -534,6 +534,18 @@ async function saveDaily(c: C, siteId: string, day: string, text: string, tagsIn
   return { id, appended: false, tags, site: acc.site };
 }
 
+// 낱말 규칙이 안전을 못 잡은 글은 AI로 한 번 더(키가 있을 때만, 뒤에서). 안전이면 표시 붙이고 긴급 알림.
+async function aiSafety(c: C, orgId: string, dailyId: string, siteName: string, text: string) {
+  if (!c.env.ANTHROPIC_API_KEY || autoTags(text).includes('안전')) return;
+  const r = await classifySafety(c.env, text);
+  if (!r?.safety) return;
+  const d = await c.env.DB.prepare('SELECT tags FROM dailies WHERE id=?').bind(dailyId).first<any>();
+  const tags = new Set(String(d?.tags || '').split(',').filter(Boolean)); tags.add('안전');
+  await c.env.DB.prepare('UPDATE dailies SET tags=? WHERE id=?').bind([...tags].join(','), dailyId).run();
+  await audit(c.env, orgId, null, 'daily.ai_safety', dailyId, r.reason);
+  await notify(c.env, orgId, ['owner', 'admin'], { title: `[안전] ${siteName}`, body: text.slice(0, 120), url: `/#d-${dailyId}`, tag: 'safety-' + dailyId, urgent: true }, 'safety', `safety-ai:${dailyId}:${text.length}`);
+}
+
 app.post('/api/dailies', async (c) => {
   const m = mem(c, 'member');
   const b = await body(c);
@@ -549,6 +561,7 @@ app.post('/api/dailies', async (c) => {
   const r = await saveDaily(c, String(b.siteId || ''), day, text, b.tags, summary, missing);
   await rememberClient(c, m.orgId, b.clientId, r.id);
   if (autoTags(text).includes('안전') || (Array.isArray(b.tags) && b.tags.includes('안전'))) await later(c, notify(c.env, m.orgId, ['owner', 'admin'], { title: `[안전] ${r.site.name}`, body: text.slice(0, 120), url: `/#d-${r.id}`, tag: 'safety-' + r.id, urgent: true }, 'safety', `safety:${r.id}:${text.length}`));
+  else await later(c, aiSafety(c, m.orgId, r.id, r.site.name, text));
   return c.json({ ok: true, id: r.id, appended: r.appended, tags: r.tags });
 });
 
@@ -951,6 +964,7 @@ app.post('/api/visits', async (c) => {
   if (signBytes) await addPhoto(c, m.orgId, r.id, 'image/png', signBytes, 'sign', `${place} 확인`, id);
   await rememberClient(c, m.orgId, b.clientId, id);
   if (autoTags(line).includes('안전')) await later(c, notify(c.env, m.orgId, ['owner', 'admin'], { title: `[안전] ${r.site.name}`, body: line.slice(0, 120), url: `/#d-${r.id}`, tag: 'safety-' + r.id, urgent: true }, 'safety', `safety:${id}`));
+  else await later(c, aiSafety(c, m.orgId, r.id, r.site.name, line));
   return c.json({ ok: true, id, dailyId: r.id, tags: r.tags });
 });
 

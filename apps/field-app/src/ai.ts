@@ -55,3 +55,29 @@ export async function tidyDaily(env: Env, input: TidyInput): Promise<TidyResult 
     return null;
   }
 }
+
+const SAFETY_SYSTEM = `당신은 건설·정보통신·AS 현장 안전 담당입니다. 현장 일보 한 토막을 읽고 "안전" 표시가 필요한지만 판단합니다.
+안전 = 다침·아픔·몸 이상, 사고, 아차(다칠 뻔), 불안전한 상태·행동(보호구·측정·차단·통제 없이 작업, 장비와 사람 근접, 낙하·붕괴·화재·연기·가스·감전 위험), 사고를 숨기거나 보고하지 말자는 말.
+안전 아님 = 교육·점검·시험 정상·설치 완료·견적·문서·회의, 사업·지표·일정 위험, 연출·촬영 장면, "사고 없음"처럼 실제로 일이 없었다는 말.
+애매하면 안전으로 봅니다(놓치는 것보다 한 번 더 보는 것이 낫습니다).`;
+
+/** 낱말 규칙이 놓친 사고를 AI로 한 번 더 본다. 키가 없거나 실패하면 null. */
+export async function classifySafety(env: Env, text: string): Promise<{ safety: boolean; reason: string } | null> {
+  if (!env.ANTHROPIC_API_KEY || !text.trim()) return null;
+  try {
+    const client = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY });
+    const schema = { type: 'object', properties: { safety: { type: 'boolean' }, reason: { type: 'string' } }, required: ['safety', 'reason'], additionalProperties: false };
+    const res = await client.beta.messages.create({
+      model: env.AI_MODEL || 'claude-opus-5-5',
+      max_tokens: 300,
+      system: SAFETY_SYSTEM,
+      betas: ['server-side-fallback-2026-07-01'],
+      fallbacks: 'default',
+      output_config: { effort: 'low', format: { type: 'json_schema', schema } },
+      messages: [{ role: 'user', content: `<일보>\n${text.slice(0, 3000)}\n</일보>` }],
+    } as any) as any;
+    if (res.stop_reason === 'refusal') return null;
+    const out = JSON.parse((res.content as any[]).filter((b) => b.type === 'text').map((b) => b.text).join(''));
+    return { safety: !!out.safety, reason: String(out.reason || '').slice(0, 80) };
+  } catch { return null; }
+}
