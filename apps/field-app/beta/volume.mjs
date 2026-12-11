@@ -60,6 +60,19 @@ const SEATS = [
   { key: 'ceo', name: '대표 자리(전 회사 소유자: 알림·하루 한 장으로 Go/Stop)', type: 'ceo', org: '*', role: 'owner', sites: [] },
 ];
 
+// 다른 기업 구조로 돌릴 때: ORGS_FILE={"orgs":{키:{name,sites:{키:[이름,종류]}}},"seats":[...같은 모양],"biz":"사업 설명"}
+// 종류 = general|tel|remodel|dc|golf|as. 자리 org 는 orgs 의 키 또는 '*'(전 회사).
+let BIZ_OVERRIDE = '';
+if (process.env.ORGS_FILE) {
+  const f = JSON.parse(readFileSync(process.env.ORGS_FILE, 'utf8'));
+  for (const k of Object.keys(ORGS)) delete ORGS[k];
+  Object.assign(ORGS, f.orgs);
+  if (Array.isArray(f.seats) && f.seats.length) SEATS.splice(0, SEATS.length, ...f.seats);
+  BIZ_OVERRIDE = f.biz || '';
+}
+const CEO_EMAIL = process.env.CEO_EMAIL || 'ceo@beta.test';
+const MAIL_DOMAIN = process.env.MAIL_DOMAIN || 'beta.test';
+
 // ───────── 에이전트: 이름은 세정 에이전트 폴더에서 읽고, 없으면 기본 ─────────
 function agentList() {
   const dir = process.env.AGENTS_DIR;
@@ -109,17 +122,17 @@ async function bootstrap() {
   const h = createHash('sha256').update(sid).digest('hex');
   const uid = 'u_demo_ceo_' + randomBytes(4).toString('hex');
   const now = new Date().toISOString(), exp = new Date(Date.now() + 30 * 864e5).toISOString();
-  const sql = `INSERT OR IGNORE INTO users (id,email,name,created_at) VALUES ('${uid}','ceo@beta.test','대표(데모)','${now}');
-INSERT INTO sessions (id_hash,user_id,org_id,scope_org,expires_at,created_at) SELECT '${h}', id, NULL, NULL, '${exp}', '${now}' FROM users WHERE email='ceo@beta.test';`;
+  const sql = `INSERT OR IGNORE INTO users (id,email,name,created_at) VALUES ('${uid}','${CEO_EMAIL}','대표(데모)','${now}');
+INSERT INTO sessions (id_hash,user_id,org_id,scope_org,expires_at,created_at) SELECT '${h}', id, NULL, NULL, '${exp}', '${now}' FROM users WHERE email='${CEO_EMAIL}';`;
   writeFileSync(join(OUT, 'bootstrap.sql'), sql);
-  ST.jars['ceo@beta.test'] = 'fa_sid=' + sid; save();
+  ST.jars[CEO_EMAIL] = 'fa_sid=' + sid; save();
   console.log('만든 파일:', join(OUT, 'bootstrap.sql'), '→ npx wrangler d1 execute <DB이름> --remote --file', join(OUT, 'bootstrap.sql'));
 }
 
 // ───────── 1) 시험 공간 만들기 ─────────
 async function seed() {
   const key = process.env.SETUP_KEY;
-  const CEO = 'ceo@beta.test';
+  const CEO = CEO_EMAIL;
   if (!ST.jars[CEO] && !key) throw new Error('먼저 bootstrap 을 하거나 SETUP_KEY 를 주세요.');
   if (!ST.jars[CEO]) await must(CEO, 'POST', '/api/auth/setup', { token: key, email: CEO, name: '대표(가상)' });
   const kindOf = (kinds, k) => kinds.find((x) => k === 'as' ? x.mode === 'as' : x.name.startsWith({ general: '일반', tel: '정보통신', remodel: '리모델링', dc: '데이터센터', golf: '골프장' }[k]));
@@ -135,7 +148,7 @@ async function seed() {
   for (let ai = 0; ai < agents.length; ai++) {
     for (const seat of seatsFor(ai)) {
       if (seat.type === 'ceo') continue; // 대표 자리는 소유자 계정 하나(ceo@beta.test)를 함께 씀
-      const email = `a${ai + 1}.${seat.key}@beta.test`;
+      const email = `a${ai + 1}.${seat.key}@${MAIL_DOMAIN}`;
       const orgKeys = seat.org === '*' ? Object.keys(ORGS) : [seat.org];
       for (const ok of orgKeys) {
         const jar = `${email}|${ok}`;
@@ -153,10 +166,11 @@ async function seed() {
 }
 
 // ───────── 2) 자리마다 행동 만들기(claude -p) ─────────
-const BIZ = `우리 그룹(가상 이름): 오르홀딩스(지주·기획), 골드인베스트(자산·자금), 오르파트너스(CM·사업관리: 칸 리조트 리모델링, 120MW 데이터센터),
+const BIZ_DEFAULT = `우리 그룹(가상 이름): 오르홀딩스(지주·기획), 골드인베스트(자산·자금), 오르파트너스(CM·사업관리: 칸 리조트 리모델링, 120MW 데이터센터),
 이엠테크(정보통신 공사·AS: LH 아파트 통신 공구, 아파트 AS), 칸리조트·칸CC(포천 리조트 리모델링·골프장 개보수·시설 AS).
 일보 순환: 현장은 말로 적고 → 정리 → 작성자 확인 "승인" → 원장. 공정 4단(Master→3주 Look Ahead→주간 약속→일일 TBM), PPC(약속 지킨 비율) 80% 정상,
 제약 대장(도면·자재·인력·장비·선행·허가), 출입 인원=인원관리, 안전 최우선(추락·감전·화재·질식·협착), 결정은 대표 Go/Stop, 마감 대장(입찰·인허가·계약).`;
+const BIZ = () => BIZ_OVERRIDE || BIZ_DEFAULT;
 
 function seatPrompt(agent, seat, snap, round) {
   const kinds = {
@@ -170,7 +184,7 @@ function seatPrompt(agent, seat, snap, round) {
     viewer: `보기만 한다. 행동은 없고 의견만 낸다.`,
   };
   return `너는 "${agent}" 에이전트다. 지금은 "${seat.name}" 자리에 앉아 현장일보 앱(휴대폰)을 실제로 쓰는 사람처럼 일한다. 회차 ${round}.${persona(agent)}
-${BIZ}
+${BIZ()}
 지켜야 할 것: 모든 이름·회사·숫자는 가상. 실제 사람 이름, 주민번호, 계좌, 전화번호, 실제 단가·내역서는 쓰지 않는다(민감 차단이 잘 되는지 보려고 가짜 형식을 아주 가끔 섞는 것은 괜찮다, 그때는 "test":"sensitive" 를 붙인다).
 이 자리에서 할 일: ${kinds[seat.type]}
 지금 화면에서 보이는 것(서버 응답 요약):
@@ -240,16 +254,16 @@ async function act(seat, jars, a, ctx) {
     case 'deadline': return call(j.jar, 'POST', '/api/deadlines', { title: a.title, due: a.due, biz: a.biz, owner: a.owner });
     case 'decide': {
       let id = a.id;
-      if (!id || id === '*') { const ov = (await call('ceo@beta.test', 'GET', '/api/overview')).data; id = ov?.orgs?.flatMap((x) => x.decisions)?.[0]?.id; }
-      return id ? call('ceo@beta.test', 'POST', `/api/decisions/${id}/decide`, { status: a.status, comment: a.comment || '' }) : { status: -1, data: 'no-item' };
+      if (!id || id === '*') { const ov = (await call(CEO_EMAIL, 'GET', '/api/overview')).data; id = ov?.orgs?.flatMap((x) => x.decisions)?.[0]?.id; }
+      return id ? call(CEO_EMAIL, 'POST', `/api/decisions/${id}/decide`, { status: a.status, comment: a.comment || '' }) : { status: -1, data: 'no-item' };
     }
     default: return { status: -2, data: 'unknown ' + a.do };
   }
 }
 
 async function runSeat(agent, ai, seat, round) {
-  const email = `a${ai + 1}.${seat.key}@beta.test`;
-  const jars = seat.type === 'ceo' ? [{ jar: 'ceo@beta.test', ok: 'hold' }]
+  const email = `a${ai + 1}.${seat.key}@${MAIL_DOMAIN}`;
+  const jars = seat.type === 'ceo' ? [{ jar: CEO_EMAIL, ok: Object.keys(ORGS)[0] }]
     : (seat.org === '*' ? Object.keys(ORGS) : [seat.org]).map((ok) => ({ jar: `${email}|${ok}`, ok }));
   const snap = await snapshot(seat, jars);
   const t0 = Date.now();
