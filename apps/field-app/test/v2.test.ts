@@ -214,3 +214,46 @@ describe('알림 규칙', () => {
     expect(calls.length).toBe(h >= 21 || h < 7 ? 0 : 1);
   });
 });
+
+describe('링크 로그인은 그 회사 하나로 묶인다(남의 계정 가로채기 막기)', () => {
+  it('다른 회사 관리자가 대표 이메일로 링크를 만들어도 대표의 다른 회사·결정에 손대지 못한다', async () => {
+    const { owner, org } = await setup('대표회사');
+    const dec = (await owner.call('POST', '/api/decisions', { title: '증자 안건' })).data;
+    // 공격자: 자기 회사를 만들고 대표 이메일(boss@co.kr)로 초대 링크를 만든다
+    const atk = await new Client('evil@x.kr').login();
+    const evilOrg = (await atk.call('POST', '/api/orgs', { name: '가짜회사' })).data.orgId;
+    const r = await atk.call('POST', '/api/invites', { email: 'boss@co.kr', role: 'viewer', siteIds: [] });
+    const token = new URL(r.data.link).searchParams.get('invite')!;
+    const victim = new Client('boss@co.kr');
+    expect((await victim.call('POST', '/api/auth/link', { invite: token })).status).toBe(200);
+    const me = (await victim.call('GET', '/api/me')).data;
+    expect(me.orgs.map((o: any) => o.id)).toEqual([evilOrg]);
+    expect((await victim.call('POST', '/api/me/org', { orgId: org })).status).toBe(403);
+    expect((await victim.call('POST', `/api/decisions/${dec.id ?? dec.decision?.id}/decide`, { status: 'go' })).status).toBe(403);
+    expect((await victim.call('GET', '/api/overview')).data.orgs.every((o: any) => o.id !== org)).toBe(true);
+    expect((await victim.call('POST', '/api/orgs', { name: 'x' })).status).toBe(403);
+    // 원래 대표 세션은 그대로 결정할 수 있다
+    expect((await owner.call('POST', `/api/decisions/${dec.id ?? dec.decision?.id}/decide`, { status: 'go' })).status).toBe(200);
+  });
+  it('초대로 소유자 등급이 내려가지 않는다', async () => {
+    const { owner, org } = await setup();
+    const r = await owner.call('POST', '/api/invites', { email: 'boss@co.kr', role: 'member', siteIds: [] });
+    if (r.status === 200) {
+      const token = new URL(r.data.link).searchParams.get('invite')!;
+      await new Client('boss@co.kr').call('POST', '/api/auth/link', { invite: token });
+    }
+    const me = (await owner.call('GET', '/api/me')).data;
+    expect(me.orgs.find((o: any) => o.id === org).role).toBe('owner');
+  });
+  it('숨긴 일보는 직원에게 안 보이고, 남의 알림 주소는 가로챌 수 없다', async () => {
+    const { owner, s1 } = await setup();
+    const w = await invite(owner, 'w@co.kr', 'member', [s1]);
+    const d = (await w.call('POST', '/api/dailies', { siteId: s1, raw: '오늘 작업' })).data;
+    await owner.call('POST', `/api/dailies/${d.id}/hide`, { reason: '잘못 올림' });
+    expect((await w.call('GET', `/api/dailies/${d.id}`)).status).toBe(404);
+    expect((await w.call('GET', '/api/dailies?hidden=1')).data.items?.some?.((x: any) => x.id === d.id) ?? false).toBe(false);
+    const sub = { endpoint: 'https://fcm.googleapis.com/fcm/send/abc', keys: { p256dh: 'p', auth: 'a' } };
+    expect((await owner.call('POST', '/api/push/subscribe', sub)).status).toBe(200);
+    expect((await w.call('POST', '/api/push/subscribe', sub)).status).toBe(409);
+  });
+});

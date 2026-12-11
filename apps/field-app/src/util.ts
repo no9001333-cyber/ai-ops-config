@@ -21,7 +21,7 @@ export interface Env {
 
 export interface Me { id: string; email: string; name: string }
 export interface Membership { orgId: string; role: Role; orgName: string }
-export type Vars = { me: Me; mem: Membership; sid: string };
+export type Vars = { me: Me; mem: Membership; sid: string; scope: string | null };
 export type C = Context<{ Bindings: Env; Variables: Vars }>;
 
 export const nowIso = () => new Date().toISOString();

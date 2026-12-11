@@ -120,7 +120,9 @@ addEventListener('online', () => { flushOutbox(); if (V.querySelector('#rt')) ro
 export async function logout() {
   const n = await outbox.count();
   if (n && !confirmInline(`보내지 못한 ${n}건이 이 휴대폰에서 지워집니다. 그래도 로그아웃할까요?`)) return;
-  try { await api('POST', '/api/auth/logout'); } catch {}
+  let endpoint = null;
+  try { const reg = await navigator.serviceWorker?.getRegistration(); const sub = await reg?.pushManager?.getSubscription(); if (sub) { endpoint = sub.endpoint; await sub.unsubscribe(); } } catch {}
+  try { await api('POST', '/api/auth/logout', endpoint ? { endpoint } : {}); } catch {}
   await outbox.clearUser(S.me?.id);
   for (const k of ['draft', 'site', 'asDraft']) store.del(mine(k));
   S.me = null; S.org = null; route();

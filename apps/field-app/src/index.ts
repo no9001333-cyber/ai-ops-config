@@ -86,32 +86,35 @@ app.post('/api/auth/verify', async (c) => {
 });
 
 /** 이메일로 사용자 찾기(없으면 만듦) → 초대가 있으면 가입 처리 → 세션 쿠키 발급 */
-async function loginAs(c: C, email: string, name: unknown, invite?: unknown) {
+async function loginAs(c: C, email: string, name: unknown, invite?: unknown, viaLink = false) {
   let user = await c.env.DB.prepare('SELECT * FROM users WHERE email=?').bind(email).first<any>();
   if (!user) {
     user = { id: newId('u_'), email, name: str(name, 40, '이름', false) || email.split('@')[0] };
     await c.env.DB.prepare('INSERT INTO users (id,email,name,created_at) VALUES (?,?,?,?)').bind(user.id, email, user.name, nowIso()).run();
   }
   let orgId: string | null = null;
+  let scopeOrg: string | null = null;
   if (invite) {
     const inv = await validInvite(c, invite);
     if (inv.email !== email) throw bad('초대받은 이메일로 로그인해 주세요.');
     await c.env.DB.batch([
       c.env.DB.prepare(`INSERT INTO members (org_id,user_id,role,status,created_at) VALUES (?,?,?,'active',?)
-        ON CONFLICT(org_id,user_id) DO UPDATE SET role=excluded.role, status='active', removed_at=NULL`).bind(inv.org_id, user.id, inv.role, nowIso()),
+        ON CONFLICT(org_id,user_id) DO UPDATE SET role=CASE WHEN members.role='owner' AND members.status='active' THEN 'owner' ELSE excluded.role END, status='active', removed_at=NULL`).bind(inv.org_id, user.id, inv.role, nowIso()),
       c.env.DB.prepare('UPDATE invites SET used_at=? WHERE token_hash=?').bind(nowIso(), inv.token_hash),
       ...parseJson<string[]>(inv.site_ids, []).map((sid) =>
         c.env.DB.prepare('INSERT OR IGNORE INTO site_members (site_id,user_id,can_approve) VALUES (?,?,0)').bind(sid, user.id)),
     ]);
     orgId = inv.org_id;
-    await audit(c.env, orgId, user.id, 'member.join', user.id, inv.role);
+    // 링크만으로 들어온 세션은 그 회사 하나로 묶는다. 본인이 스스로 만든 로그인 링크만 예외.
+    if (viaLink && inv.created_by !== user.id) scopeOrg = inv.org_id;
+    await audit(c.env, orgId, user.id, viaLink ? 'auth.link' : 'member.join', user.id, inv.role);
   } else {
     const m = await c.env.DB.prepare(`SELECT org_id FROM members WHERE user_id=? AND status='active' ORDER BY created_at LIMIT 1`).bind(user.id).first<any>();
     orgId = m?.org_id ?? null;
   }
   const sid = randomToken();
-  await c.env.DB.prepare('INSERT INTO sessions (id_hash,user_id,org_id,expires_at,created_at) VALUES (?,?,?,?,?)')
-    .bind(await sha256(sid), user.id, orgId, new Date(Date.now() + SESSION_DAYS * 864e5).toISOString(), nowIso()).run();
+  await c.env.DB.prepare('INSERT INTO sessions (id_hash,user_id,org_id,scope_org,expires_at,created_at) VALUES (?,?,?,?,?,?)')
+    .bind(await sha256(sid), user.id, orgId, scopeOrg, new Date(Date.now() + SESSION_DAYS * 864e5).toISOString(), nowIso()).run();
   setCookie(c, COOKIE, sid, { httpOnly: true, secure: !devMode(c), sameSite: 'Lax', path: '/', maxAge: SESSION_DAYS * 86400 });
   await audit(c.env, orgId, user.id, 'auth.login');
   return c.json({ ok: true });
@@ -127,7 +130,7 @@ async function validInvite(c: C, token: unknown) {
 app.post('/api/auth/link', async (c) => {
   const b = await body(c);
   const inv = await validInvite(c, str(b.invite, 100, '링크'));
-  return loginAs(c, inv.email, b.name, b.invite);
+  return loginAs(c, inv.email, b.name, b.invite, true);
 });
 
 // 최초 소유자 들어오기: 서버 비밀값 SETUP_TOKEN 을 아는 사람만. 소유자가 휴대폰을 바꿨을 때 복구용으로도 쓴다.
@@ -150,12 +153,13 @@ app.use('/api/*', async (c, next) => {
   if (['/api/auth/request', '/api/auth/verify', '/api/auth/link', '/api/auth/setup', '/api/health'].includes(p)) return next();
   const sid = getCookie(c, COOKIE);
   if (!sid) throw new HttpError(401, '로그인이 필요합니다.');
-  const s = await c.env.DB.prepare(`SELECT s.id_hash, s.org_id, s.expires_at, u.id, u.email, u.name FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id_hash=?`)
+  const s = await c.env.DB.prepare(`SELECT s.id_hash, s.org_id, s.scope_org, s.expires_at, u.id, u.email, u.name FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.id_hash=?`)
     .bind(await sha256(sid)).first<any>();
   if (!s || Date.parse(s.expires_at) < Date.now()) { deleteCookie(c, COOKIE, { path: '/' }); throw new HttpError(401, '로그인이 필요합니다.'); }
   c.set('me', { id: s.id, email: s.email, name: s.name });
   c.set('sid', s.id_hash);
-  if (s.org_id) {
+  c.set('scope', s.scope_org ?? null);
+  if (s.org_id && (!s.scope_org || s.scope_org === s.org_id)) {
     const m = await c.env.DB.prepare(`SELECT m.role, o.name FROM members m JOIN orgs o ON o.id=m.org_id WHERE m.org_id=? AND m.user_id=? AND m.status='active'`)
       .bind(s.org_id, s.id).first<any>();
     if (m) c.set('mem', { orgId: s.org_id, role: m.role, orgName: m.name });
@@ -178,6 +182,8 @@ async function later(c: C, p: Promise<unknown>) {
 app.get('/api/health', (c) => c.json({ ok: true }));
 
 app.post('/api/auth/logout', async (c) => {
+  const b = await body(c);
+  if (b.endpoint) await c.env.DB.prepare('DELETE FROM push_subs WHERE endpoint_hash=? AND user_id=?').bind(await sha256(String(b.endpoint)), c.get('me').id).run();
   await c.env.DB.prepare('DELETE FROM sessions WHERE id_hash=?').bind(c.get('sid')).run();
   deleteCookie(c, COOKIE, { path: '/' });
   return c.json({ ok: true });
@@ -185,7 +191,8 @@ app.post('/api/auth/logout', async (c) => {
 
 app.get('/api/me', async (c) => {
   const me = c.get('me');
-  const orgs = (await c.env.DB.prepare(`SELECT o.id, o.name, m.role FROM members m JOIN orgs o ON o.id=m.org_id WHERE m.user_id=? AND m.status='active' ORDER BY o.name`).bind(me.id).all<any>()).results;
+  const orgs = (await c.env.DB.prepare(`SELECT o.id, o.name, m.role FROM members m JOIN orgs o ON o.id=m.org_id WHERE m.user_id=? AND m.status='active' ORDER BY o.name`).bind(me.id).all<any>()).results
+    .filter((o: any) => !c.get('scope') || o.id === c.get('scope'));
   return c.json({ me, org: c.get('mem') ?? null, orgs, aiEnabled: !!c.env.ANTHROPIC_API_KEY, appName: c.env.APP_NAME || '현장일보' });
 });
 
@@ -198,6 +205,7 @@ app.patch('/api/me', async (c) => {
 
 app.post('/api/me/org', async (c) => {
   const b = await body(c);
+  if (c.get('scope') && c.get('scope') !== String(b.orgId || '')) throw new HttpError(403, '링크로 들어온 상태에서는 다른 회사로 옮길 수 없습니다. 메일 확인 로그인으로 다시 들어와 주세요.');
   const ok = await c.env.DB.prepare(`SELECT 1 FROM members WHERE org_id=? AND user_id=? AND status='active'`).bind(String(b.orgId || ''), c.get('me').id).first();
   if (!ok) throw new HttpError(403, '그 회사에 소속되어 있지 않습니다.');
   await c.env.DB.prepare('UPDATE sessions SET org_id=? WHERE id_hash=?').bind(b.orgId, c.get('sid')).run();
@@ -207,6 +215,7 @@ app.post('/api/me/org', async (c) => {
 // 회사 만들기: 만든 사람이 소유자. 기본 현장 유형 5개를 넣는다.
 app.post('/api/orgs', async (c) => {
   const b = await body(c);
+  if (c.get('scope')) throw new HttpError(403, '링크로 들어온 상태에서는 회사를 만들 수 없습니다.');
   const name = str(b.name, 60, '회사 이름');
   const me = c.get('me');
   const orgId = newId('o_');
@@ -398,7 +407,7 @@ app.get('/api/dailies', async (c) => {
   if (q.from && isDay(q.from)) { where.push('d.day>=?'); args.push(q.from); }
   if (q.to && isDay(q.to)) { where.push('d.day<=?'); args.push(q.to); }
   if (q.mine === '1') { where.push('d.author_id=?'); args.push(me.id); }
-  if (q.hidden !== '1') where.push('d.hidden=0');
+  if (q.hidden !== '1' || !admin) where.push('d.hidden=0'); // 숨긴 일보는 관리자만
   if (!admin) { // 직원: 배정 현장 + 본인 일보
     where.push(`(d.author_id=? OR d.site_id IN (SELECT site_id FROM site_members WHERE user_id=?))`);
     args.push(me.id, me.id);
@@ -519,7 +528,7 @@ app.post('/api/dailies', async (c) => {
 app.get('/api/dailies/:id', async (c) => {
   const m = mem(c);
   const d = await c.env.DB.prepare(`${DAILY_SELECT} WHERE d.id=? AND d.org_id=?`).bind(c.req.param('id'), m.orgId).first<any>();
-  if (!d) throw new HttpError(404, '일보를 찾을 수 없습니다.');
+  if (!d || (d.hidden && ROLE_RANK[m.role] < ROLE_RANK.admin)) throw new HttpError(404, '일보를 찾을 수 없습니다.');
   const acc = await siteAccess(c, d.site_id);
   if (!acc.canSee && d.author_id !== c.get('me').id) throw new HttpError(403, '볼 권한이 없습니다.');
   return c.json({ ...dailyOut(d), canApprove: acc.canApprove, canEdit: d.author_id === c.get('me').id && d.state !== 'approved' });
@@ -591,7 +600,7 @@ app.post('/api/decisions/:id/decide', async (c) => {
   // 결정은 안건이 속한 회사의 소유자만. 지금 보고 있는 회사와 달라도 된다(대표 하루 한 장·알림에서 바로 결정).
   const dq = await c.env.DB.prepare('SELECT org_id FROM decisions WHERE id=?').bind(c.req.param('id')).first<any>();
   const own = dq && await c.env.DB.prepare(`SELECT 1 FROM members WHERE org_id=? AND user_id=? AND role='owner' AND status='active'`).bind(dq.org_id, c.get('me').id).first();
-  if (!own) throw new HttpError(dq ? 403 : 404, dq ? '권한이 없습니다.' : '안건을 찾을 수 없습니다.');
+  if (!own || (c.get('scope') && c.get('scope') !== dq.org_id)) throw new HttpError(dq ? 403 : 404, dq ? '권한이 없습니다.' : '안건을 찾을 수 없습니다.');
   const m = { orgId: dq.org_id as string };
   const b = await body(c);
   const status = b.status;
@@ -827,17 +836,17 @@ app.post('/api/photos', async (c) => {
 
 app.get('/api/photos/:id', async (c) => {
   const m = mem(c);
-  const p = await c.env.DB.prepare('SELECT p.*, d.site_id, d.author_id AS daily_author FROM photos p JOIN dailies d ON d.id=p.daily_id WHERE p.id=? AND p.org_id=?').bind(c.req.param('id'), m.orgId).first<any>();
-  if (!p) throw new HttpError(404, '사진을 찾을 수 없습니다.');
+  const p = await c.env.DB.prepare('SELECT p.*, d.site_id, d.hidden, d.author_id AS daily_author FROM photos p JOIN dailies d ON d.id=p.daily_id WHERE p.id=? AND p.org_id=?').bind(c.req.param('id'), m.orgId).first<any>();
+  if (!p || (p.hidden && ROLE_RANK[m.role] < ROLE_RANK.admin)) throw new HttpError(404, '사진을 찾을 수 없습니다.');
   const acc = await siteAccess(c, p.site_id);
   if (!acc.canSee && p.daily_author !== c.get('me').id) throw new HttpError(403, '볼 권한이 없습니다.');
-  return new Response(blobBytes(p.data), { headers: { 'Content-Type': p.mime, 'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff' } });
+  return new Response(blobBytes(p.data), { headers: { 'Content-Type': p.mime, 'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'; sandbox" } });
 });
 
 app.get('/api/dailies/:id/photos', async (c) => {
   const m = mem(c);
-  const d = await c.env.DB.prepare('SELECT site_id, author_id FROM dailies WHERE id=? AND org_id=?').bind(c.req.param('id'), m.orgId).first<any>();
-  if (!d) throw new HttpError(404, '일보를 찾을 수 없습니다.');
+  const d = await c.env.DB.prepare('SELECT site_id, author_id, hidden FROM dailies WHERE id=? AND org_id=?').bind(c.req.param('id'), m.orgId).first<any>();
+  if (!d || (d.hidden && ROLE_RANK[m.role] < ROLE_RANK.admin)) throw new HttpError(404, '일보를 찾을 수 없습니다.');
   const acc = await siteAccess(c, d.site_id);
   if (!acc.canSee && d.author_id !== c.get('me').id) throw new HttpError(403, '볼 권한이 없습니다.');
   const rows = (await c.env.DB.prepare('SELECT id, kind, caption, visit_id AS visitId, created_at AS at FROM photos WHERE daily_id=? ORDER BY created_at').bind(c.req.param('id')).all<any>()).results;
@@ -957,7 +966,8 @@ app.post('/api/dailies/:id/hide', async (c) => {
 app.get('/api/overview', async (c) => {
   const me = c.get('me');
   const today = kstDay();
-  const orgs = (await c.env.DB.prepare(`SELECT o.id, o.name, m.role FROM members m JOIN orgs o ON o.id=m.org_id WHERE m.user_id=? AND m.status='active' AND m.role IN ('owner','admin') ORDER BY o.name`).bind(me.id).all<any>()).results;
+  const orgs = (await c.env.DB.prepare(`SELECT o.id, o.name, m.role FROM members m JOIN orgs o ON o.id=m.org_id WHERE m.user_id=? AND m.status='active' AND m.role IN ('owner','admin') ORDER BY o.name`).bind(me.id).all<any>()).results
+    .filter((o: any) => !c.get('scope') || o.id === c.get('scope'));
   const out = [];
   for (const o of orgs) {
     const sites = (await c.env.DB.prepare(`SELECT id, name FROM sites WHERE org_id=? AND state='active' ORDER BY name`).bind(o.id).all<any>()).results;
@@ -986,6 +996,8 @@ app.post('/api/push/subscribe', async (c) => {
   if (u.protocol !== 'https:' || !PUSH_HOSTS.some((r) => r.test(u.hostname))) throw bad('지원하지 않는 알림 서비스입니다.');
   const p256dh = str(b.keys?.p256dh, 200, '알림 키'), auth = str(b.keys?.auth, 100, '알림 키');
   const h = await sha256(endpoint);
+  const owner = await c.env.DB.prepare('SELECT user_id FROM push_subs WHERE endpoint_hash=?').bind(h).first<any>();
+  if (owner && owner.user_id !== c.get('me').id) throw new HttpError(409, '이 휴대폰 알림은 다른 사람 이름으로 켜져 있습니다. 그 사람이 로그아웃한 뒤 다시 켜 주세요.');
   await c.env.DB.prepare(`INSERT INTO push_subs (endpoint_hash,user_id,endpoint,p256dh,auth,created_at) VALUES (?,?,?,?,?,?)
     ON CONFLICT(endpoint_hash) DO UPDATE SET user_id=excluded.user_id, p256dh=excluded.p256dh, auth=excluded.auth`).bind(h, c.get('me').id, endpoint, p256dh, auth, nowIso()).run();
   await audit(c.env, c.get('mem')?.orgId ?? null, c.get('me').id, 'push.on', u.hostname);
