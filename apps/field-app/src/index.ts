@@ -1041,10 +1041,11 @@ app.get('/api/overview', async (c) => {
     const decisions = decAll.slice(0, 20).map((d: any) => ({ ...d, detail: d.detail.slice(0, 160) }));
     // 오늘 결정된 안건(누가 무엇으로) — 다른 소유자가 바꾼 결정도 사라지지 않고 하루 동안 보임
     const decidedToday = (await c.env.DB.prepare(`SELECT d.id, d.title, d.status, u.name AS by FROM decisions d LEFT JOIN users u ON u.id=d.decided_by WHERE d.org_id=? AND d.status IN ('go','stop') AND d.decided_at>=? ORDER BY d.decided_at DESC LIMIT 10`).bind(o.id, new Date(Date.now() - 864e5).toISOString()).all<any>()).results;
-    const dlAll = (await c.env.DB.prepare(`SELECT id, due, title FROM deadlines WHERE org_id=? AND status='open' AND due<=? ORDER BY due`).bind(o.id, addDays(today, 7)).all<any>()).results;
+    const dlAll = (await c.env.DB.prepare(`SELECT id, due, title FROM deadlines WHERE org_id=? AND status='open' AND due<=? ORDER BY due, created_at DESC`).bind(o.id, addDays(today, 7)).all<any>()).results;
     const overdue = dlAll.filter((d: any) => d.due < today);
     const upcoming = dlAll.filter((d: any) => d.due >= today);
-    const deadlines = [...overdue.slice(0, 10), ...upcoming.slice(0, 20)]; // 지난 마감 먼저 10 + 다가오는 20(내일 마감이 잘리지 않게)
+    const soon = upcoming.filter((d: any) => d.due <= addDays(today, 1));
+    const deadlines = [...overdue.slice(0, 10), ...soon.slice(0, 40), ...upcoming.filter((d: any) => d.due > addDays(today, 1)).slice(0, Math.max(0, 20 - soon.length))]; // 오늘·내일 마감은 잘리지 않게(40까지)
     const dueSoon = upcoming.filter((d: any) => d.due <= addDays(today, 1)).length;
     const pending = (await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies WHERE org_id=? AND state='pending' AND hidden=0`).bind(o.id).first<any>()).n;
     out.push({ id: o.id, name: o.name, role: o.role, canDecide: o.role === 'owner', sites: sites.length, wrote: wrote.size,

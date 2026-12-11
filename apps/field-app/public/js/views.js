@@ -1,4 +1,4 @@
-import { $, esc, api, S, toast, route, renderNav, loadMe, logout, STATE, ROLE, V } from './core.js';
+import { $, esc, api, S, toast, route, renderNav, loadMe, logout, STATE, ROLE, V, store, mine } from './core.js';
 import { pushState, pushOn, pushOff, PUSH_TEXT } from './push.js';
 
 // ───────── 일보 목록·상세 ─────────
@@ -32,9 +32,10 @@ export async function viewDaily(id) {
     ${d.missing.length ? `<p class="warn">빠진 것: ${esc(d.missing.join(', '))}</p>` : ''}
     ${d.tags.length ? `<div>${d.tags.map((t) => `<span class="tag ${t === '안전' ? 'hot' : 'pending'}">${esc(t)}</span>`).join('')}</div>` : ''}
     <h3>원문</h3><p style="white-space:pre-wrap;margin:0">${esc(d.raw)}</p>
+    ${d.revisions?.length ? `<details><summary class="meta">고치기 전 원문 ${d.revisions.length}건</summary>${d.revisions.map((v) => `<p class="meta" style="white-space:pre-wrap">${esc(v.savedAt.slice(0, 16).replace('T', ' '))} (${STATE[v.state] || esc(v.state)})\n${esc(v.raw)}</p>`).join('')}</details>` : ''}
     <div id="ph"></div>
     <div class="btns">
-      ${d.canEdit ? `<a href="#write-${esc(d.siteId)}"><button type="button">이어서 쓰기</button></a>` : ''}
+      ${d.canEdit ? `<button type="button" class="${d.state === 'returned' ? 'main' : ''}" id="cont">${d.state === 'returned' ? '고쳐서 다시 올리기' : '이어서 쓰기'}</button>` : ''}
       ${d.canApprove && d.state === 'pending' ? '<button class="go" id="ap">승인</button><button class="stop" id="rt">반려</button>' : ''}
       ${d.canApprove && d.state !== 'pending' ? '<button id="ro">확인 대기로 되돌리기</button>' : ''}
       <button id="pr">인쇄·PDF</button>
@@ -46,6 +47,8 @@ export async function viewDaily(id) {
     $('#ph').innerHTML = (vis ? `<h3>방문 ${p.visits.length}건</h3>${vis}` : '') + (p.photos.length ? `<h3>사진·서명</h3><div class="thumbs">${p.photos.map((x) => `<a href="/api/photos/${esc(x.id)}" target="_blank" rel="noopener"><img loading="lazy" src="/api/photos/${esc(x.id)}" alt="${esc(x.caption || '사진')}"></a>`).join('')}</div>` : '');
   }).catch(() => {});
   const review = async (action, note = '') => { try { await api('POST', `/api/dailies/${id}/review`, { action, note }); toast(action === 'approve' ? '승인했습니다.' : action === 'return' ? '반려했습니다.' : '되돌렸습니다.'); viewDaily(id); } catch (e) { $('#st').textContent = e.message; } };
+  // 이어 쓰기·반려 보완은 그 일보의 날짜로(지난 날 반려도 그날 일보에 붙음)
+  $('#cont')?.addEventListener('click', () => { store.set(mine('draft'), { site: d.siteId, day: d.day, raw: '', tags: [] }); location.hash = 'write-' + d.siteId; });
   $('#ap')?.addEventListener('click', () => review('approve'));
   $('#ro')?.addEventListener('click', () => review('reopen'));
   $('#rt')?.addEventListener('click', () => {

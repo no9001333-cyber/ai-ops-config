@@ -6,6 +6,7 @@ const RESULT = [['done', '완료'], ['revisit', '재방문'], ['quote', '견적'
 const NOSIGN = ['부재', '고객 거부', '공용부', '전화로 확인'];
 
 export async function viewAS(site) {
+  api('GET', '/api/board').then((b) => { const r = (b.returned || []); const el = document.getElementById('retBox'); if (r.length && el) el.innerHTML = `<div class="card warn"><b>반려 ${r.length}건 — 눌러서 고쳐 주세요</b>${r.map((x) => `<a class="meta" style="display:block" href="#d-${esc(x.id)}">${esc(x.day.slice(5))} ${esc(x.site)}: ${esc(x.review_note || '')}</a>`).join('')}</div>`; }).catch(() => {});
   const sites = writable();
   store.set(mine('site'), site.id);
   const key = mine('asDraft');
@@ -15,6 +16,7 @@ export async function viewAS(site) {
 
   V.innerHTML = `
   ${sites.length > 1 ? `<div class="chips" id="sites">${sites.map((s) => `<button data-s="${esc(s.id)}" aria-pressed="${s.id === site.id}">${esc(s.name)}</button>`).join('')}</div>` : `<p class="sitename">${esc(site.name)}</p>`}
+  <div id="retBox"></div>
   <div id="todayBox" class="card today"><span class="meta">오늘 방문 불러오는 중…</span></div>
   <form id="f" class="write">
     <label for="place">어디 (단지·동호수·고객)</label>
