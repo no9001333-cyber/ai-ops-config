@@ -64,7 +64,7 @@ async function adminMembers(ad) {
     }
     try {
       const r = await api('POST', '/api/invites', { email: $('#ie').value, name: $('#in').value, title: $('#it').value, role: $('#ir').value, siteIds: [...picked] });
-      $('#il').innerHTML = `<p class="ok">${r.mailed ? '초대 메일을 보냈습니다. ' : ''}아래 링크를 문자·카톡으로 보내세요. 링크를 열면 바로 들어옵니다(7일 안, 처음 연 뒤 하루 동안 3번까지 — 카톡에서 열고 사파리·홈 화면에서 다시 눌러도 됨).</p><p class="meta">보낼 글 예: "${esc($('#in').value || '')}님, 현장일보 앱 링크입니다. 눌러서 들어오신 뒤 마이크 누르고 오늘 한 일 말하고 '올리기' 한 번이면 끝입니다."</p><input readonly id="lk" value="${esc(r.link)}"><div class="btns"><button type="button" class="main" id="shr">카톡·문자로 보내기</button><button type="button" id="cp">링크 복사</button></div>`;
+      $('#il').innerHTML = `<p class="ok">${r.mailed ? '초대 메일을 보냈습니다. ' : ''}아래 링크를 문자·카톡으로 보내세요. 링크를 열면 바로 들어옵니다(7일 안, 처음 연 뒤 2시간 안 3번까지 — 카톡에서 열고 사파리·홈 화면에서 다시 눌러도 됨).</p><p class="meta">보낼 글 예: "${esc($('#in').value || '')}님, 현장일보 앱 링크입니다. 눌러서 들어오신 뒤 마이크 누르고 오늘 한 일 말하고 '올리기' 한 번이면 끝입니다."</p><input readonly id="lk" value="${esc(r.link)}"><div class="btns"><button type="button" class="main" id="shr">카톡·문자로 보내기</button><button type="button" id="cp">링크 복사</button></div>`;
       $('#shr').addEventListener('click', () => share(r.link, $('#in').value));
       $('#cp').addEventListener('click', async () => { try { await navigator.clipboard.writeText(r.link); toast('복사했습니다.'); } catch { $('#lk').select(); } });
     } catch (er) { $('#il').innerHTML = `<p class="warn">${esc(er.message)}</p>`; }

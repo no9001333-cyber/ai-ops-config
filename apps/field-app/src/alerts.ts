@@ -31,7 +31,7 @@ export async function notify(env: Env, orgId: string, roles: Role[], msg: PushMe
       if (n.n >= DAILY_CAP) continue;
     }
     // 회사에 묶인 구독은 그 회사 알림만, 로그인 끊긴 회사(skip_orgs)는 빼고
-    const subs = (await env.DB.prepare(`SELECT endpoint_hash, endpoint, p256dh, auth FROM push_subs WHERE user_id=? AND (?='' OR ((org_id IS NULL OR org_id=?) AND instr(',' || skip_orgs || ',', ',' || ? || ',')=0))`).bind(u.user_id, orgId || '', orgId || '', orgId || '').all<any>()).results;
+    const subs = (await env.DB.prepare(`SELECT endpoint_hash, endpoint, p256dh, auth FROM push_subs WHERE user_id=? AND (?='' OR ((org_id IS NULL OR instr(',' || org_id || ',', ',' || ? || ',')>0) AND instr(',' || skip_orgs || ',', ',' || ? || ',')=0))`).bind(u.user_id, orgId || '', orgId || '', orgId || '').all<any>()).results;
     if (!subs.length) continue;
     let ok = false;
     for (const s of subs) {

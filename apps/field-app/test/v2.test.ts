@@ -626,4 +626,72 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
     expect(autoTags('hospital 현장 배관')).not.toContain('안전');
   });
 
+  it('16회차: 여러 회사 알림·로그인 끊기·재로그인 링크, 다른 회사 사고는 보기만, 퇴사자 다시 들이기 소유자만, 로그인한 휴대폰에서 이름 초대 합류, 안전·민감 새 변형', async () => {
+    const { owner, s1 } = await setup('A사');
+    const o2 = await new Client('boss3@co.kr').login();
+    const org2 = (await o2.call('POST', '/api/orgs', { name: 'B사' })).data.orgId;
+    const k2 = (await o2.call('GET', '/api/kinds')).data[0];
+    const b1 = (await o2.call('POST', '/api/sites', { name: 'B현장', kindId: k2.id })).data.id;
+    // 관리자 둘째 회사 합류(본인 휴대폰)
+    const ra = await owner.call('POST', '/api/invites', { email: 'mg@co.kr', role: 'member', siteIds: [s1] });
+    const mg = new Client('mg@co.kr');
+    await mg.call('POST', '/api/auth/link', { invite: new URL(ra.data.link).searchParams.get('invite') });
+    const rb = await o2.call('POST', '/api/invites', { email: 'mg@co.kr', role: 'member', siteIds: [b1] });
+    expect((await mg.call('POST', '/api/auth/link', { invite: new URL(rb.data.link).searchParams.get('invite') })).status).toBe(200);
+    // 알림 구독은 두 회사 모두
+    expect((await mg.call('POST', '/api/push/subscribe', { endpoint: 'https://fcm.googleapis.com/fcm/send/x16', keys: { p256dh: 'p', auth: 'a' } })).status).toBe(200);
+    const sub = await env.DB.prepare(`SELECT org_id FROM push_subs WHERE endpoint LIKE '%x16'`).first<any>();
+    expect(String(sub.org_id).split(',').length).toBe(2);
+    // B사 화면에 있을 때 A사 관리자가 로그인 끊기 → B사는 남고, 구독에서 A사만 빠짐
+    await mg.call('POST', '/api/me/org', { orgId: org2 });
+    const mid = (await owner.call('GET', '/api/members')).data.members.find((m: any) => m.email === 'mg@co.kr').id;
+    await owner.call('POST', `/api/members/${mid}/logout`);
+    const me1 = await mg.call('GET', '/api/me');
+    expect(me1.status).toBe(200);
+    expect(me1.data.orgs.length).toBe(1);
+    expect((await env.DB.prepare(`SELECT org_id FROM push_subs WHERE endpoint LIKE '%x16'`).first<any>()).org_id).toBe(org2);
+    // 다른 휴대폰에서 A사 소유자의 재로그인 [링크] → 들어옴(여러 회사 사람도)
+    const rl = await owner.call('POST', `/api/members/${mid}/login-link`);
+    const mg2 = new Client('mg@co.kr');
+    expect((await mg2.call('POST', '/api/auth/link', { invite: new URL(rl.data.link).searchParams.get('invite') })).status).toBe(200);
+    // 다른 회사 사고는 보기만, 세션 회사는 안 바뀜
+    const w = await owner.call('POST', '/api/dailies', { siteId: s1, raw: '사다리에서 떨어져 의식 없음 119', clientId: 'c16a' });
+    expect(w.data.tags).toContain('안전');
+    const boss = await new Client('boss@co.kr').login();
+    const rc = await o2.call('POST', '/api/invites', { email: 'boss@co.kr', role: 'owner' });
+    await boss.call('POST', '/api/auth/link', { invite: new URL(rc.data.link).searchParams.get('invite') });
+    await boss.call('POST', '/api/me/org', { orgId: org2 });
+    const fd = await boss.call('GET', '/api/dailies/' + w.data.id);
+    expect(fd.data.foreign?.orgId).toBeTruthy();
+    expect(fd.data.canApprove).toBe(false);
+    expect((await boss.call('GET', '/api/me')).data.org.orgId).toBe(org2);
+    // 퇴사자 다시 들이기는 소유자만
+    const rq = await owner.call('POST', '/api/invites', { email: 'quit@co.kr', role: 'member', siteIds: [s1] });
+    const q = new Client('quit@co.kr'); await q.call('POST', '/api/auth/link', { invite: new URL(rq.data.link).searchParams.get('invite') });
+    const qid = (await owner.call('GET', '/api/members')).data.members.find((m: any) => m.email === 'quit@co.kr').id;
+    await owner.call('DELETE', `/api/members/${qid}`);
+    const ad = new Client('ad16@co.kr');
+    const rad = await owner.call('POST', '/api/invites', { email: 'ad16@co.kr', role: 'admin' });
+    await ad.call('POST', '/api/auth/link', { invite: new URL(rad.data.link).searchParams.get('invite') });
+    const rq2 = await ad.call('POST', '/api/invites', { email: 'quit@co.kr', role: 'member', siteIds: [s1] });
+    if (rq2.status === 200) expect((await new Client('quit@co.kr').call('POST', '/api/auth/link', { invite: new URL(rq2.data.link).searchParams.get('invite') })).status).toBe(403);
+    // 로그인한 휴대폰에서 이름만 초대(B사) → 새 계정 없이 합류
+    const rn = await o2.call('POST', '/api/invites', { name: '반장', role: 'member', siteIds: [b1] });
+    const ban = await new Client('ban16@co.kr').login();
+    const ri = await owner.call('POST', '/api/invites', { email: 'ban16@co.kr', role: 'member', siteIds: [s1] });
+    await ban.call('POST', '/api/auth/link', { invite: new URL(ri.data.link).searchParams.get('invite') });
+    expect((await ban.call('POST', '/api/auth/link', { invite: new URL(rn.data.link).searchParams.get('invite') })).status).toBe(200);
+    expect((await ban.call('GET', '/api/me')).data.orgs.length).toBe(2);
+    // 이름에 '대표'
+    expect((await ban.call('PATCH', '/api/me', { name: '대표(데모)' })).status).toBe(400);
+    for (const t of ['영하 15도 한파 작업중지 기사 저체온 증상 떨림', '감전돼 쓰러짐 맥박 없음 119', 'Minh kẹt tay ở cửa tủ', '老刘 搬梯子 砸到 脚 了', 'AS 밀폐 맨홀 숨쉬기 답답해서 바로 나옴', '반장이 다친 보조공한테 오늘 일 없었던 걸로 하자고 함'])
+      expect(autoTags(t), t).toContain('안전');
+    for (const t of ['응급실 가는 길 지도 출입구에 다시 붙임', '사다리 고무발 6개 교체, 전도 방지 확인', '심폐소생술 교육 30명 수료'])
+      expect(autoTags(t), t).not.toContain('안전');
+    for (const t of ['공동현관 1-2-3-4 누르면 열림', '공동현관 ❷❺❽⓿', 'door code is one-three-five-seven', 'NVR root/root', '주민번호 88O214-1O98765', 'Vietcombank 0071 0004 12345', '체류증 번호 받아 적음 AB1234567', '교회 집사라 수요예배 빠짐', '출입문 비번: 일곱 여덟 아홉 영', '열쇠함 번호 6-6-1'])
+      expect(findSensitive(t).length, t).toBeGreaterThan(0);
+    for (const t of ['통신실 1030 입실 단자 정리', '기계실 / 완료 / 1400 펌프 점검', '뇌졸중 의심 119', '교도소 앞 상가 단자함 정리', '옆 문 1200 x 2100 규격', '공동현관 1-2층 배선 정리'])
+      expect(findSensitive(t), t).toEqual([]);
+  });
+
 });

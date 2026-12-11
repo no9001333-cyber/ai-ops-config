@@ -42,7 +42,7 @@ export const writable = () => S.sites.filter((s) => s.canWrite);
 export const canApproveAny = () => isAdmin() || S.sites.some((s) => s.canApprove);
 
 export async function loadMe() {
-  try { const d = await api('GET', '/api/me'); S.me = d.me; S.org = d.org; S.orgs = d.orgs; S.ai = d.aiEnabled; document.title = d.appName; $('#appTitle').textContent = d.appName; }
+  try { const d = await api('GET', '/api/me'); S.me = d.me; if (d.me) store.set('lastUser', d.me.id); S.org = d.org; S.orgs = d.orgs; S.ai = d.aiEnabled; document.title = d.appName; $('#appTitle').textContent = d.appName; }
   catch (e) { S.me = null; if (e.status !== 401) throw e; }
   if (S.org) S.sites = await api('GET', '/api/sites');
 }
@@ -85,6 +85,8 @@ const mod = {};
 const load = (name) => (mod[name] ||= import(`./${name}.js`));
 export async function route() {
   window.scrollTo(0, 0);
+  // 이미 로그인한 휴대폰에서 다른 회사 초대 링크를 열었을 때: 링크를 버리지 않고 들어가기 화면으로(그 회사가 더해짐)
+  if (S.me && new URLSearchParams(location.search).get('invite')) { $('#nav').hidden = true; return (await load('login')).viewLogin(); }
   if (!S.me || !S.org) {
     $('#nav').hidden = true; $('#orgBtn').hidden = true;
     const m = await load('login');
@@ -149,6 +151,8 @@ export const outbox = {
   async all() { try { const all = await tx('readonly', (s) => s.getAll()); return all.filter((x) => x.userId === S.me?.id).sort((a, b) => a.at - b.at); } catch { return []; } },
   async count() { return (await this.all()).length; },
   async del(id) { await tx('readwrite', (s) => s.delete(id)); },
+  // 로그인이 끊긴 뒤(회사에서 빠짐 등)에도 그 사람이 보관해 둔 글을 볼 수 있게
+  async ofUser(userId) { try { const all = await tx('readonly', (s) => s.getAll()); return all.filter((x) => x.userId === userId && x.kind !== 'photo').sort((a, b) => a.at - b.at); } catch { return []; } },
   async clearUser(userId) { try { const all = await tx('readonly', (s) => s.getAll()); await tx('readwrite', (s) => { for (const x of all) if (x.userId === userId) s.delete(x.id); }); } catch {} },
 };
 let flushing = false;

@@ -22,9 +22,10 @@ export async function viewList() {
 
 export async function viewDaily(id) {
   let d = await api('GET', '/api/dailies/' + id);
-  if (d.moved) { await loadMe(); toast('그 회사로 옮겨 보여 드립니다.'); d = await api('GET', '/api/dailies/' + id); }
+  const fo = d.foreign;
   const items = Object.entries(d.summary);
   V.innerHTML = `<p class="noprint"><a href="#list">← 일보 목록</a></p>
+  ${fo ? `<div class="card note"><b>${esc(fo.org)}</b> 일보입니다(보기만). 승인·반려하려면 <button type="button" id="fgo">${esc(fo.org)}로 바꾸기</button></div>` : ''}
   <div class="card">
     <h2 style="margin-top:0">${esc(d.site)} 일보 · ${esc(d.day)}</h2>
     <div class="meta"><span class="tag ${d.state}">${STATE[d.state]}</span>작성 ${esc(d.author)}${d.reviewer ? ` · ${d.state === 'approved' ? '승인' : '처리'} ${esc(d.reviewer)}` : ''}</div>
@@ -49,6 +50,7 @@ export async function viewDaily(id) {
   }).catch(() => {});
   const review = async (action, note = '') => { try { await api('POST', `/api/dailies/${id}/review`, { action, note }); toast(action === 'approve' ? '승인했습니다.' : action === 'return' ? '반려했습니다.' : '되돌렸습니다.'); viewDaily(id); } catch (e) { $('#st').textContent = e.message; } };
   // 이어 쓰기·반려 보완은 그 일보의 날짜로(지난 날 반려도 그날 일보에 붙음)
+  $('#fgo')?.addEventListener('click', async () => { await api('POST', '/api/me/org', { orgId: fo.orgId }); await loadMe(); route(); });
   $('#cont')?.addEventListener('click', () => { store.set(mine('draft'), { site: d.siteId, day: d.day, raw: '', tags: [] }); location.hash = 'write-' + d.siteId; });
   $('#ap')?.addEventListener('click', () => review('approve'));
   $('#ro')?.addEventListener('click', () => review('reopen'));

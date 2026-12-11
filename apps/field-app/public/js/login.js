@@ -1,4 +1,4 @@
-import { $, esc, api, S, store, loadMe, route, flushOutbox, logout, V, toast } from './core.js';
+import { $, esc, api, S, store, loadMe, route, flushOutbox, logout, V, toast, outbox } from './core.js';
 
 // ───────── 로그인 ─────────
 export function viewLogin() {
@@ -32,8 +32,17 @@ export function viewLogin() {
     });
     return;
   }
+  // 로그인이 끊겼는데 휴대폰에 못 보낸 글이 남아 있으면 알리고, 복사해서 관리자에게 보낼 수 있게(사고 글이 휴대폰에 묻히지 않게)
+  const lastUser = store.get('lastUser', '');
+  if (lastUser) outbox.ofUser(lastUser).then((left) => {
+    if (!left.length || !$('#pend')) return;
+    const text = left.map((x) => { const p = x.payload || {}; return `[${p.day || ''}] ${p.raw || [p.place, p.body].filter(Boolean).join(' / ') || ''}`; }).join('\n');
+    $('#pend').hidden = false;
+    $('#pend').innerHTML = `<b>이 휴대폰에 보내지 못한 글 ${left.length}건</b><p class="meta">로그인이 끊겨 아직 회사로 가지 않았습니다. 다시 들어오면 자동으로 보냅니다. 들어올 수 없으면 [글 복사] 후 관리자에게 카톡으로 보내 주세요.${/안전|사고|다침|부상|추락|끼임|감전|화재|119/.test(text) ? ' <b class="warn">사고 글이 들어 있습니다.</b>' : ''}</p><div class="btns"><button type="button" id="pcp">글 복사</button></div>`;
+    $('#pcp').addEventListener('click', async () => { try { if (navigator.share) await navigator.share({ text }); else { await navigator.clipboard.writeText(text); toast('복사했습니다. 관리자에게 붙여 넣어 보내 주세요.'); } } catch {} });
+  });
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
-  V.innerHTML = `${standalone ? '<div class="login card note"><b>홈 화면 앱을 처음 여셨습니다</b><p class="meta">사파리(브라우저)에서 이 앱을 열고 <b>내 정보 → 코드 받기</b>를 누른 뒤, 아래 [코드로 들어오기] 칸에 넣으세요. 한 번만 하면 됩니다.</p></div>' : ''}<div class="login card">
+  V.innerHTML = `<div class="login card note" id="pend" hidden></div>${standalone ? '<div class="login card note"><b>홈 화면 앱을 처음 여셨습니다</b><p class="meta">사파리(브라우저)에서 이 앱을 열고 <b>내 정보 → 코드 받기</b>를 누른 뒤, 아래 [코드로 들어오기] 칸에 넣으세요. 한 번만 하면 됩니다.</p></div>' : ''}<div class="login card">
     <h2>로그인</h2><p class="meta">${invite ? '초대받은 이메일을 넣으면 코드를 보내 드립니다.' : '회사 이메일을 넣으면 로그인 코드를 보내 드립니다.'} 비밀번호는 없습니다.</p>
     <form id="f1"><label for="em">이메일</label><input id="em" type="email" autocomplete="email" inputmode="email" required value="${esc(q.get('email') || store.get('email', ''))}">
     <div class="btns"><button class="main" id="b1">코드 받기</button></div></form>
