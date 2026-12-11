@@ -18,7 +18,7 @@ from check_text import load_words, check  # noqa: E402
 
 REQUIRED_SECTIONS = ["## 역할", "## 입력", "## 출력", "## 금지", "## 검증"]
 ALLOWED_TOOLS = {"Read", "Grep", "Glob", "Write", "Edit", "Bash", "WebSearch", "WebFetch"}
-READ_ONLY = {"plan-legal", "plan-redteam"}
+READ_ONLY = {"plan-legal", "plan-redteam", "plan-security"}
 WRITE_TOOLS = {"Write", "Edit", "Bash"}
 MODELS = {"opus", "sonnet", "haiku", "fable", "inherit"}
 
