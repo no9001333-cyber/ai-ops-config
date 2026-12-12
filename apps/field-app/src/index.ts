@@ -707,6 +707,7 @@ app.post('/api/dailies', async (c) => {
   const people = Number(b.people);
   if (Number.isInteger(people) && people > 0 && people <= 500) await c.env.DB.prepare('UPDATE dailies SET people=? WHERE id=?').bind(people, r.id).run();
   await rememberClient(c, m.orgId, b.clientId, r.id);
+  await soloReport(c, m.orgId, r.site.id, day, c.get('me').id);
   if (autoTags(text).includes('안전') || (Array.isArray(b.tags) && b.tags.includes('안전'))) await later(c, notify(c.env, m.orgId, ['owner', 'admin'], { title: `[안전] ${r.site.name}`, body: text.slice(0, 120), url: `/#d-${r.id}`, tag: 'safety-' + r.id, urgent: true }, 'safety', `safety:${r.id}:${text.length}`));
   else await later(c, aiSafety(c, m.orgId, r.id, r.site.name, text));
   return c.json({ ok: true, id: r.id, appended: r.appended, tags: r.tags });
@@ -851,6 +852,57 @@ app.post('/api/orders/:id/forward', async (c) => {
   return c.json({ ok: true, ...r });
 });
 
+// ───────── 1인 현장: 현장 사람이 한 명뿐이면 그 사람이 소장 겸 작업자. 일보를 올리면 그대로 현장 일보로 확정돼 같은 계통(운영→대표)으로 올라간다 ─────────
+async function siteHeadcount(env: Env, orgId: string, siteId: string) {
+  const r = await env.DB.prepare(`SELECT COUNT(*) AS n FROM site_members sm JOIN members mm ON mm.org_id=? AND mm.user_id=sm.user_id AND mm.status='active' AND mm.role IN ('member','admin','owner') WHERE sm.site_id=?`).bind(orgId, siteId).first<any>();
+  return Number(r?.n || 0);
+}
+async function soloReport(c: C, orgId: string, siteId: string, day: string, userId: string) {
+  const mine = await c.env.DB.prepare('SELECT 1 FROM site_members WHERE site_id=? AND user_id=?').bind(siteId, userId).first();
+  if (!mine || (await siteHeadcount(c.env, orgId, siteId)) !== 1) return;
+  const d = await c.env.DB.prepare('SELECT raw, tags, people FROM dailies WHERE org_id=? AND site_id=? AND day=? AND author_id=? AND hidden=0').bind(orgId, siteId, day, userId).first<any>();
+  if (!d) return;
+  const tags = new Set<string>(String(d.tags).split(',').filter((t: string) => t === '안전'));
+  for (const t of autoTags(d.raw)) if (t === '안전') tags.add(t);
+  if (/(어제 계획: (?!계획대로)|오늘 진행: (?!정상)|지연|중지)/.test(d.raw)) tags.add('지연');
+  tags.add('1인');
+  const cur = await c.env.DB.prepare('SELECT id, state FROM site_reports WHERE site_id=? AND day=?').bind(siteId, day).first<any>();
+  const t = nowIso();
+  if (cur?.state === 'approved') return;
+  if (cur) await c.env.DB.prepare(`UPDATE site_reports SET raw=?, people=?, tags=?, state='confirmed', boss_id=?, updated_at=? WHERE id=?`).bind(d.raw, d.people || 1, [...tags].join(','), userId, t, cur.id).run();
+  else await c.env.DB.prepare(`INSERT INTO site_reports (id,org_id,site_id,day,raw,people,tags,state,boss_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'confirmed',?,?,?)`).bind(newId('sr_'), orgId, siteId, day, d.raw, d.people || 1, [...tags].join(','), userId, t, t).run();
+}
+
+// ───────── 출퇴근: 앱 체크(1인 현장·명단 체크). 출입 단말기·QR도 같은 칸으로 들어온다 ─────────
+app.get('/api/attend', async (c) => {
+  const m = mem(c, 'member');
+  const siteId = String(c.req.query('siteId') || '');
+  const sm = await c.env.DB.prepare('SELECT 1 FROM site_members WHERE site_id=? AND user_id=?').bind(siteId, c.get('me').id).first();
+  if (!sm) throw new HttpError(404, '내 현장이 아닙니다.');
+  const a = await c.env.DB.prepare('SELECT in_at, out_at, src FROM attendance WHERE site_id=? AND user_id=? AND day=?').bind(siteId, c.get('me').id, kstDay()).first<any>();
+  return c.json({ day: kstDay(), in: a?.in_at || null, out: a?.out_at || null, src: a?.src || null, solo: (await siteHeadcount(c.env, m.orgId, siteId)) === 1 });
+});
+app.post('/api/attend', async (c) => {
+  const m = mem(c, 'member');
+  const b = await body(c);
+  const siteId = String(b.siteId || '');
+  const site = await c.env.DB.prepare(`SELECT s.state FROM sites s JOIN site_members sm ON sm.site_id=s.id AND sm.user_id=? WHERE s.id=? AND s.org_id=?`).bind(c.get('me').id, siteId, m.orgId).first<any>();
+  if (!site) throw new HttpError(404, '내 현장이 아닙니다.');
+  if (site.state === 'closed') throw new HttpError(403, '종료된 현장입니다.');
+  const action = b.action === 'out' ? 'out' : 'in';
+  const day = kstDay(), t = nowIso();
+  const cur = await c.env.DB.prepare('SELECT id, in_at, out_at FROM attendance WHERE site_id=? AND user_id=? AND day=?').bind(siteId, c.get('me').id, day).first<any>();
+  if (action === 'in') {
+    if (cur?.in_at) return c.json({ ok: true, in: cur.in_at, duplicate: true }); // 출근은 처음 찍은 시각을 지킴
+    if (cur) await c.env.DB.prepare('UPDATE attendance SET in_at=? WHERE id=?').bind(t, cur.id).run();
+    else await c.env.DB.prepare(`INSERT INTO attendance (id,org_id,site_id,user_id,day,in_at,src) VALUES (?,?,?,?,?,?,'app')`).bind(newId('at_'), m.orgId, siteId, c.get('me').id, day, t).run();
+    return c.json({ ok: true, in: t });
+  }
+  if (!cur?.in_at) throw bad('출근 체크를 먼저 해 주세요.');
+  await c.env.DB.prepare('UPDATE attendance SET out_at=? WHERE id=?').bind(t, cur.id).run();
+  return c.json({ ok: true, out: t });
+});
+
 // ───────── 현장 운영 화면(소장): 반 일보 모으기 → 현장 일보 1장, 지시 나눠 주기, 오늘 인원 ─────────
 async function bossOf(c: C, siteId: string) {
   const m = mem(c, 'member');
@@ -884,6 +936,7 @@ app.get('/api/site/:id/today', async (c) => {
   }
   const draft = [...new Set(flags), ...body].join('\n');
   const people = rows.reduce((a: number, r: any) => a + (r.people || 0), 0);
+  const att = await c.env.DB.prepare('SELECT COUNT(*) AS n FROM attendance WHERE site_id=? AND day=? AND in_at IS NOT NULL').bind(site.id, day).first<any>();
   const inbox = [];
   const ords = (await c.env.DB.prepare(`SELECT o.*, u.name AS from_name FROM orders o LEFT JOIN users u ON u.id=o.from_id WHERE o.org_id=? AND o.created_at>=? AND o.to_role<>'crew' AND (o.site_id=? OR o.site_id IS NULL) AND o.from_id<>? ORDER BY o.created_at DESC LIMIT 30`).bind(m.orgId, new Date(Date.now() - 14 * 864e5).toISOString(), site.id, c.get('me').id).all<any>()).results;
   for (const o of ords) {
@@ -894,7 +947,7 @@ app.get('/api/site/:id/today', async (c) => {
     if (my === 'done' && (!cs || cs.closed)) continue;
     inbox.push({ id: o.id, text: o.text, from: o.said_by || o.from_name || '', due: o.due, status: my, forwarded: !!ch, crew: cs ? { total: cs.total, done: cs.done, doing: cs.doing, cannot: cs.cannot.length, none: cs.none } : null });
   }
-  return c.json({ site: { id: site.id, name: site.name }, day, crew: rows, missing: rows.filter((x: any) => !x.boss && !x.dailyId).map((x: any) => x.crew || x.name), draft, people,
+  return c.json({ site: { id: site.id, name: site.name }, day, crew: rows, missing: rows.filter((x: any) => !x.boss && !x.dailyId).map((x: any) => x.crew || x.name), draft, people, attended: Number(att?.n || 0),
     byCrew: rows.filter((x: any) => !x.boss).map((x: any) => ({ crew: x.crew || x.name, people: x.people, wrote: !!x.dailyId })),
     report: rep ? { id: rep.id, raw: rep.raw, people: rep.people, state: rep.state, reviewNote: rep.review_note, reviewer: rep.reviewer || '' } : null, orders: inbox });
 });

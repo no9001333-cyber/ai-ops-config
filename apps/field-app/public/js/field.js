@@ -16,6 +16,7 @@ export async function viewField(site) {
 
   V.innerHTML = `
   ${sites.length > 1 ? `<div class="chips" id="sites">${sites.map((s) => `<button data-s="${esc(s.id)}" aria-pressed="${s.id === site.id}">${esc(s.name)}</button>`).join('')}</div>` : `<p class="sitename">${esc(site.name)}</p>`}
+  <div id="attBox" class="att"></div>
   <div id="ordBox"></div>
   <div id="retBox"></div>
   <div id="todayBox" class="card today"><span class="meta">오늘 일보 불러오는 중…</span></div>
@@ -40,6 +41,7 @@ export async function viewField(site) {
   </form>`;
 
   ordersBox($('#ordBox'));
+  attBox(site);
   // 반려된 일보는 첫 화면 맨 위에(알림을 안 켜도 보이게)
   api('GET', '/api/board').then((b) => { const r = (b.returned || []); if (r.length) $('#retBox').innerHTML = `<div class="card warn"><b>반려 ${r.length}건 — 눌러서 고쳐 주세요</b>${r.map((x) => `<a class="meta" style="display:block" href="#d-${esc(x.id)}">${esc(x.day.slice(5))} ${esc(x.site)}: ${esc(x.review_note || '')}</a>`).join('')}</div>`; }).catch(() => {});
   const raw = $('#raw'), cnt = $('#cnt');
@@ -150,4 +152,20 @@ export async function viewField(site) {
     } catch (er) { showWarn(esc(er.message)); $('#st').textContent = ''; }
     finally { btn.disabled = false; }
   });
+}
+
+// 출근 체크(한 번 누름). 1인 현장이면 올린 일보가 그대로 현장 일보로 확정돼 위로 올라간다고 알려 줌
+const hm = (iso) => iso ? new Date(new Date(iso).getTime() + 9 * 36e5).toISOString().slice(11, 16) : '';
+export async function attBox(site) {
+  const el = $('#attBox');
+  if (!el) return;
+  let a;
+  try { a = await api('GET', `/api/attend?siteId=${encodeURIComponent(site.id)}`); } catch { el.innerHTML = ''; return; }
+  el.innerHTML = `<div class="card slim attrow">${a.in
+    ? `<span><b>출근 ${hm(a.in)}</b>${a.out ? ` · 퇴근 ${hm(a.out)}` : ''}${a.src && a.src !== 'app' ? ' <span class="meta">(출입문)</span>' : ''}</span>${a.out ? '' : '<button class="small" id="attOut">퇴근</button>'}`
+    : '<span class="meta">아직 출근 전</span><button class="main" id="attIn">출근 체크</button>'}</div>
+    ${a.solo ? '<p class="hint">혼자 맡은 현장입니다. 올린 일보가 그대로 현장 일보로 확정돼 위로 올라갑니다.</p>' : ''}`;
+  const go = async (action) => { try { await api('POST', '/api/attend', { siteId: site.id, action }); attBox(site); } catch (e) { toast(e.message); } };
+  $('#attIn')?.addEventListener('click', () => go('in'));
+  $('#attOut')?.addEventListener('click', () => go('out'));
 }

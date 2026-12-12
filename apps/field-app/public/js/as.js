@@ -1,4 +1,5 @@
 // AS 방문 한 화면: 방문 한 건 = 카드 하나. 장소 고르고, 말하고, 결과 누르고, 서명 받고 "저장하고 다음".
+import { attBox } from './field.js';
 import { $, esc, api, store, mine, toast, today, addDay, nowHM, uid, writable, sendOrKeep, keptLine, shrinkPhoto, attachMic, V, ordersBox } from './core.js';
 import { findSensitiveDetail, maskSensitive, autoTags } from '../lib/rules.js';
 
@@ -19,6 +20,7 @@ export async function viewAS(site) {
 
   V.innerHTML = `
   ${sites.length > 1 ? `<div class="chips" id="sites">${sites.map((s) => `<button data-s="${esc(s.id)}" aria-pressed="${s.id === site.id}">${esc(s.name)}</button>`).join('')}</div>` : `<p class="sitename">${esc(site.name)}</p>`}
+  <div id="attBox" class="att"></div>
   <div id="ordBox"></div>
   <div id="retBox"></div>
   ${fixDay() !== today() ? `<p class="warn">${esc(fixDay())} 일보 보완 중입니다. 저장하면 그날로 들어갑니다. <button type="button" class="link" id="toToday">오늘로</button></p>` : ''}
@@ -60,6 +62,7 @@ export async function viewAS(site) {
     V.querySelectorAll('#ns [data-n]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.n === st.noSign));
   };
   draw();
+  ordersBox($('#ordBox')); attBox(site);
   ['input', 'change'].forEach((ev) => $('#f').addEventListener(ev, () => { $('#warn').hidden = true; save(); }));
   $('#sites')?.addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) location.hash = '#write-' + b.dataset.s; });
   $('#arrNow').addEventListener('click', () => { st.arrived = nowHM(); draw(); save(); });

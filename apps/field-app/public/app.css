@@ -136,3 +136,5 @@ table.mini{width:100%;border-collapse:collapse;font-size:15px}
 table.mini td{padding:6px 4px;border-top:1px solid #eee}
 table.mini td:last-child{text-align:right}
 .warn{color:#b45309}
+.attrow{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.attrow .main{width:auto;min-height:44px;padding:0 18px}

@@ -407,6 +407,27 @@ describe('지휘 계통: 반장 → 소장 → 운영 → 대표', () => {
   });
 });
 
+describe('1인 현장', () => {
+  it('혼자 맡은 현장: 출근 체크, 일보 올리면 그대로 현장 일보로 확정돼 운영→대표 계통에 올라감, 지시도 본인이 받음', async () => {
+    const { owner, sa } = await setup('1인');
+    const as = await invite(owner, 'as1@co.kr', 'member', [sa]);
+    let a = (await as.call('GET', `/api/attend?siteId=${sa}`)).data;
+    expect([a.in, a.solo]).toEqual([null, true]);
+    expect((await as.call('POST', '/api/attend', { siteId: sa, action: 'out' })).status).toBe(400); // 출근 전 퇴근 안 됨
+    const i1 = (await as.call('POST', '/api/attend', { siteId: sa })).data.in;
+    expect((await as.call('POST', '/api/attend', { siteId: sa })).data.in).toBe(i1); // 처음 시각 지킴
+    await as.call('POST', '/api/dailies', { siteId: sa, raw: '오늘 진행: 날씨로 지연\n○○아파트 인터폰 교체' });
+    const list = (await owner.call('GET', '/api/site-reports?state=confirmed')).data;
+    const r = list.find((x: any) => x.tags.includes('1인'));
+    expect(r.people).toBe(1);
+    expect(r.tags).toContain('지연');
+    expect((await owner.call('POST', `/api/site-reports/${r.id}/review`, { action: 'approve' })).status).toBe(200);
+    const o = (await owner.call('POST', '/api/orders', { text: '내일 부품 회수', siteId: sa })).data;
+    expect(o.recipients).toBe(1);
+    expect((await owner.call('GET', `/api/attend?siteId=${sa}`)).status).toBe(404); // 남의 현장 출근 기록은 못 봄
+  });
+});
+
 describe('세정 베타 보완: 결정권·팀 승인', () => {
   it('소유자는 계열사 대표를 소유자로 초대해 그 회사 안건을 직접 결정하게 한다', async () => {
     const { owner } = await setup();

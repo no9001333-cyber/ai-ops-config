@@ -147,7 +147,7 @@ export async function ceoReport(env: Env) {
     const dec = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM decisions WHERE org_id=? AND status='pending'`).bind(o.id).first<any>()).n;
     // 지휘 계통: 소장이 있는 현장은 운영이 확정한 현장 일보 1장, 소장 없는 현장(혼자 일하는 AS)은 확정된 일보로 센다
     const sr = await env.DB.prepare(`SELECT COUNT(*) AS s, COALESCE(SUM(people),0) AS p, SUM(tags LIKE '%지연%') AS late FROM site_reports WHERE org_id=? AND day=? AND state='approved'`).bind(o.id, day).first<any>();
-    const solo = await env.DB.prepare(`SELECT COUNT(DISTINCT site_id) AS s FROM dailies d WHERE org_id=? AND day=? AND state='approved' AND hidden=0 AND NOT EXISTS (SELECT 1 FROM site_members b WHERE b.site_id=d.site_id AND b.can_approve=1)`).bind(o.id, day).first<any>();
+    const solo = await env.DB.prepare(`SELECT COUNT(DISTINCT site_id) AS s FROM dailies d WHERE org_id=? AND day=? AND state='approved' AND hidden=0 AND NOT EXISTS (SELECT 1 FROM site_members b WHERE b.site_id=d.site_id AND b.can_approve=1) AND NOT EXISTS (SELECT 1 FROM site_reports r WHERE r.site_id=d.site_id AND r.day=d.day)`).bind(o.id, day).first<any>();
     const done = (sr?.s || 0) + (solo?.s || 0);
     const parts = [`오늘 확정 ${done}/${sites}개 현장${sr?.p ? ` · ${sr.p}명` : ''}`];
     if (sr?.late) parts.push(`현장 지연 ${sr.late}곳`);
