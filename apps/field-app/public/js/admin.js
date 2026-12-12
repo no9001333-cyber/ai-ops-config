@@ -80,7 +80,7 @@ async function adminMembers(ad) {
   }));
   ad.querySelectorAll('button[data-lo]').forEach((b) => b.addEventListener('click', async () => {
     if (b.dataset.sure !== '1') { b.dataset.sure = '1'; b.textContent = '정말 끊기(휴대폰 분실)'; return; }
-    try { const r = await api('POST', '/api/members/' + b.closest('tr').dataset.u + '/logout'); toast(`로그인 ${r.ended}곳을 끊었습니다. 새 로그인 링크로 다시 들어옵니다.`); adminMembers(ad); } catch (er) { toast(er.message); }
+    try { const r = await api('POST', '/api/members/' + b.closest('tr').dataset.u + '/logout'); toast(`로그인 ${r.ended}곳을 끊었습니다${r.orgs > 1 ? `(내가 관리하는 회사 ${r.orgs}곳)` : ''}.${r.kept ? ' 다른 회사 화면은 그 회사 관리자가 끊어야 합니다.' : ''} 본인은 [링크]로 다시 들어옵니다.`); adminMembers(ad); } catch (er) { toast(er.message); }
   }));
   ad.querySelectorAll('button[data-rm]').forEach((b) => b.addEventListener('click', async () => {
     if (b.dataset.sure !== '1') { b.dataset.sure = '1'; b.textContent = '정말 빼기'; return; }

@@ -1,5 +1,5 @@
 // 현장 한 화면: 현장·날짜는 저절로, 말하고(또는 적고) 사진 찍고 "올리기" 한 번. 더 할 말이 생기면 같은 화면에서 또 올리면 오늘 일보에 이어 붙는다.
-import { $, esc, api, S, store, mine, toast, today, addDay, uid, writable, sendOrKeep, outbox, shrinkPhoto, attachMic, V, STATE } from './core.js';
+import { $, esc, api, S, store, mine, toast, today, addDay, uid, writable, sendOrKeep, keptLine, shrinkPhoto, attachMic, V, STATE } from './core.js';
 import { findSensitiveDetail, maskSensitive, autoTags } from '../lib/rules.js';
 
 export async function viewField(site) {
@@ -78,8 +78,7 @@ export async function viewField(site) {
   async function loadToday() {
     const box = $('#todayBox');
     // 휴대폰에 보관된 글이 있으면 한 줄로 늘 보이게(다시 들어가 확인하지 않아도 되게)
-    const keep = await outbox.count().catch(() => 0);
-    const kept = keep ? `<p class="meta warn" id="kept">전송 대기 ${keep}건 · 연결되면 저절로 보냅니다</p>` : '';
+    const kept = await keptLine();
     try {
       const rows = await api('GET', `/api/dailies?mine=1&site=${encodeURIComponent(site.id)}&from=${day}&to=${day}&limit=5`);
       const d = rows[0];

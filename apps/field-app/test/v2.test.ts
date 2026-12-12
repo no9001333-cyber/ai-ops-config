@@ -833,4 +833,36 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
       expect(findSensitive(t), t).toEqual([]);
   });
 
+  it('20회차: 날짜 모양 비번 막음, 대표는 관리하는 회사 전부 한 번에 끊음, 본인 다른 폰 로그아웃, 늦은 사고도 현장 판', async () => {
+    const { owner, s1 } = await setup('A20');
+    const B = (await owner.call('POST', '/api/orgs', { name: 'B20' })).data.orgId;
+    const A = (await owner.call('GET', '/api/me')).data.orgs.find((o: any) => o.name === 'A20').id;
+    // 상무를 A·B 둘 다 관리자로
+    const ex = await new Client('ex20@co.kr').login();
+    for (const o of [A, B]) { await owner.call('POST', '/api/me/org', { orgId: o }); const r = await owner.call('POST', '/api/invites', { email: 'ex20@co.kr', role: 'admin' }); await ex.call('POST', '/api/auth/link', { invite: new URL(r.data.link).searchParams.get('invite') }); }
+    const eid = (await owner.call('GET', '/api/members')).data.members.find((m: any) => m.email === 'ex20@co.kr').id;
+    const r = await owner.call('POST', `/api/members/${eid}/logout`);
+    expect(r.data.orgs).toBe(2);
+    expect((await ex.call('GET', '/api/me')).data.me).toBeFalsy();
+    // 본인: 다른 휴대폰 모두 로그아웃
+    const other = await new Client('own20b@co.kr').login();
+    const lo = await owner.call('POST', '/api/me/logout-others');
+    expect(lo.status).toBe(200);
+    expect((await owner.call('GET', '/api/me')).data.me).toBeTruthy();
+    // 늦게 올린 사고도 현장 판 안전 칸에
+    await owner.call('POST', '/api/me/org', { orgId: A });
+    const w = await invite(owner, 'w20@co.kr', 'member', [s1]);
+    expect((await w.call('POST', '/api/dailies', { siteId: s1, day: addDays(TODAY, -1), raw: '어제 사다리에서 떨어져 발목 다침' })).status).toBe(200);
+    const ov = (await owner.call('GET', '/api/overview')).data.orgs.find((o: any) => o.id === A);
+    expect(ov.board.find((b: any) => b.id === s1).safety).toBeGreaterThan(0);
+    for (const t of ['현관 비번 2026-12-14', '도어 비번 12/15', '현관 번호 12월 14일로 바꿈', '외국인 등록 1990.05.15-5234567', 'door 2580', '공동현관 ⑫⑭', '창고 키박스 6에 2에 9에 1', '옮기기 코드 AB12-CD34 보냄', '노조 지회장이라 회의 빠짐', '생년 1990.12.14'])
+      expect(findSensitive(t).length, t).toBeGreaterThan(0);
+    for (const t of ['새솔 103동 공동현관 / 결과 재방문 2026-12-14 / 리더기 부품 주문', '현관문 3.5m 몰딩', '출입구 CCTV 2026-12-16 설치 예정'])
+      expect(findSensitive(t), t).toEqual([]);
+    for (const t of ['제설기 날에 눈 뭉친 거 손으로 빼다 날이 갑자기 돌아 손가락 끝 잘림', '영하 15도 야간 타설 두 명 입술이 파래짐', '老张 在 冰 上 滑倒, 后脑勺 着地'])
+      expect(autoTags(t), t).toContain('안전');
+    for (const t of ['작년 감전 사고 사례로 TBM 10분 진행', '현장 숙소 난방기 일산화탄소 경보기 설치'])
+      expect(autoTags(t), t).not.toContain('안전');
+  });
+
 });

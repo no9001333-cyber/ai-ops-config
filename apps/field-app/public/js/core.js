@@ -135,7 +135,7 @@ export async function route() {
   }
 }
 addEventListener('hashchange', route);
-addEventListener('online', () => { Promise.resolve(flushOutbox()).then(async () => { const k = V.querySelector('#kept'); if (!k) return; const n = await outbox.count(); if (n) k.textContent = `전송 대기 ${n}건 · 연결되면 저절로 보냅니다`; else k.remove(); }).catch(() => {}); if (V.querySelector('#rt')) route(); });
+addEventListener('online', () => { Promise.resolve(flushOutbox()).then(refreshKept).catch(() => {}); if (V.querySelector('#rt')) route(); });
 
 export async function logout() {
   const n = await outbox.count();
@@ -167,7 +167,8 @@ async function tx(mode, fn) {
 export const outbox = {
   async add(item) { await tx('readwrite', (s) => s.put({ ...item, id: item.id || uid(), userId: S.me?.id, orgId: S.org?.orgId, at: Date.now() })); },
   async all() { try { const all = await tx('readonly', (s) => s.getAll()); return all.filter((x) => x.userId === S.me?.id).sort((a, b) => a.at - b.at); } catch { return []; } },
-  async count() { return (await this.all()).length; },
+  async count() { return (await this.all()).filter((x) => !x.failed && x.orgId === S.org?.orgId).length; },
+  async stuck() { return (await this.all()).filter((x) => x.failed).length; },
   async del(id) { await tx('readwrite', (s) => s.delete(id)); },
   // 서버가 거절한 글(현장 종료·권한 바뀜 등)은 지우지 않고 표시만 — 사고 글이 사라지지 않게
   async mark(id, why) { const all = await tx('readonly', (s) => s.getAll()); const x = all.find((y) => y.id === id); if (x) await tx('readwrite', (s) => s.put({ ...x, failed: why || '거절됨' })); },
@@ -181,8 +182,9 @@ export async function flushOutbox() {
   flushing = true;
   let sent = 0;
   try {
-    for (const it of await outbox.all()) {
-      if (it.orgId !== S.org.orgId || it.failed) continue;
+    const items = (await outbox.all()).filter((it) => it.orgId === S.org.orgId && !it.failed);
+    if (items.length) { const d = await api('GET', '/api/me').catch(() => null); if (d && d.me?.id !== S.me?.id) { location.reload(); return 0; } }
+    for (const it of items) {
       try {
         if (it.kind === 'photo') { const f = new FormData(); for (const [k, v] of Object.entries(it.fields)) f.set(k, v); f.set('file', it.blob, 'photo.jpg'); await api('POST', '/api/photos', f); }
         else await api('POST', it.kind === 'visit' ? '/api/visits' : '/api/dailies', it.payload);
@@ -193,6 +195,15 @@ export async function flushOutbox() {
   if (sent) toast(`보관해 둔 ${sent}건을 보냈습니다.`);
   return sent;
 }
+
+/** 쓰기 화면 위 한 줄: 보낼 글·보내지 못한 글 */
+export async function keptLine() {
+  const n = await outbox.count().catch(() => 0), f = await outbox.stuck().catch(() => 0);
+  return (n ? `<p class="meta warn" id="kept">전송 대기 ${n}건 · 신호가 잡히면 저절로 보냅니다</p>` : '') + (f ? `<p class="meta warn"><a href="#me">보내지 못한 글 ${f}건</a> · 내 정보에서 복사해 다시 올려 주세요</p>` : '');
+}
+async function refreshKept() { const k = V.querySelector('#kept'); if (!k) return; const n = await outbox.count(); if (n) k.textContent = `전송 대기 ${n}건 · 신호가 잡히면 저절로 보냅니다`; else k.remove(); }
+// 신호가 약해 'online'이 안 오는 곳: 보관 글이 있으면 30초마다 다시 보내 봄
+setInterval(async () => { try { if (S.org && (await outbox.count())) { await flushOutbox(); await refreshKept(); } } catch {} }, 30000);
 
 /** 서버에 보내되, 연결이 없으면 휴대폰에 보관. 결과: {ok, saved:'server'|'phone', data} */
 export async function sendOrKeep(kind, payload, extra = {}) {

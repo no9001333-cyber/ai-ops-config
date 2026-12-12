@@ -1303,7 +1303,7 @@ app.get('/api/overview', async (c) => {
     const pending = (await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies WHERE org_id=? AND state='pending' AND hidden=0`).bind(o.id).first<any>()).n;
     // 현장 한 줄 판: 현장마다 오늘 일보 여부·안전·요청·확인 대기(문제 있는 현장 먼저, 60곳까지)
     const board = sites.map((s: any) => { const g = got.filter((x: any) => x.site_id === s.id); const t = g.map((x: any) => String(x.tags));
-      return { id: s.id, name: s.name, wrote: g.length > 0, safety: t.filter((x: string) => x.includes('안전')).length, req: t.filter((x: string) => /요청|부족/.test(x)).length, pending: g.filter((x: any) => x.state === 'pending').length }; })
+      return { id: s.id, name: s.name, wrote: g.length > 0, safety: t.filter((x: string) => x.includes('안전')).length + late.filter((x: any) => x.site_id === s.id).length, req: t.filter((x: string) => /요청|부족/.test(x)).length, pending: g.filter((x: any) => x.state === 'pending').length }; })
       .sort((a: any, b: any) => (b.safety - a.safety) || ((a.wrote ? 1 : 0) - (b.wrote ? 1 : 0)) || (b.req - a.req) || a.name.localeCompare(b.name)).slice(0, 60);
     out.push({ id: o.id, name: o.name, role: o.role, canDecide: o.role === 'owner', sites: sites.length, wrote: wrote.size,
       missing: sites.filter((s: any) => !wrote.has(s.id)).map((s: any) => s.name), pending, board, signals, decisions, deadlines,
@@ -1359,14 +1359,21 @@ app.post('/api/members/:userId/logout', async (c) => {
   const others0 = (await c.env.DB.prepare(`SELECT org_id FROM members WHERE user_id=? AND status='active' AND org_id<>?`).bind(uid, m.orgId).all<any>()).results.map((x: any) => x.org_id);
   const ss = (await c.env.DB.prepare('SELECT id_hash, org_id, scope_org FROM sessions WHERE user_id=?').bind(uid).all<any>()).results;
   const bossElse = !!(await c.env.DB.prepare(`SELECT 1 FROM members WHERE user_id=? AND status='active' AND org_id<>? AND role IN ('owner','admin')`).bind(uid, m.orgId).first());
-  let ended = 0;
+  // 20회차: 끊는 사람이 권한을 가진 회사는 모두 뺀다(대표가 상무 분실폰을 한 번에 끊게). 권한 없는 회사(다른 회사 관리자 몫)는 남긴다.
+  const ctl = new Set<string>([m.orgId]);
+  for (const o of others0) {
+    const a = await c.env.DB.prepare(`SELECT (SELECT role FROM members WHERE org_id=? AND user_id=? AND status='active') AS me, (SELECT role FROM members WHERE org_id=? AND user_id=?) AS t`).bind(o, c.get('me').id, o, uid).first<any>();
+    if (a?.me === 'owner' || (a?.me === 'admin' && !['owner', 'admin'].includes(a?.t))) ctl.add(o);
+  }
+  let ended = 0, kept = 0;
   for (const x of ss) {
     const list: string[] = x.scope_org ? String(x.scope_org).split(',') : others0.concat(m.orgId);
-    if (!list.includes(m.orgId) && x.org_id !== m.orgId && x.org_id) continue;
-    const rest = list.filter((o) => o !== m.orgId && others0.includes(o));
+    if (!list.some((o) => ctl.has(o)) && !(x.org_id && ctl.has(x.org_id))) continue;
+    const rest = list.filter((o) => !ctl.has(o) && others0.includes(o));
+    if (rest.length) kept++;
     // 다른 회사에서 소유자·관리자인 사람(회장·그룹 대표)은 이 회사만 빼고 로그인을 남긴다(한 회사 관리자가 전 회사 로그아웃시키지 못하게)
     if (rest.length && bossElse) { await c.env.DB.prepare('UPDATE sessions SET scope_org=?, org_id=? WHERE id_hash=?').bind(rest.join(','), rest.includes(x.org_id) ? x.org_id : rest[0], x.id_hash).run(); continue; }
-    if (!rest.length || !x.org_id || x.org_id === m.orgId) { await c.env.DB.prepare('DELETE FROM sessions WHERE id_hash=?').bind(x.id_hash).run(); ended++; }
+    if (!rest.length || !x.org_id || ctl.has(x.org_id)) { if (rest.length && x.org_id) { await c.env.DB.prepare('UPDATE sessions SET scope_org=?, org_id=? WHERE id_hash=?').bind(rest.join(','), rest[0], x.id_hash).run(); continue; } await c.env.DB.prepare('DELETE FROM sessions WHERE id_hash=?').bind(x.id_hash).run(); ended++; }
     else await c.env.DB.prepare('UPDATE sessions SET scope_org=?, org_id=? WHERE id_hash=?').bind(rest.join(','), rest.includes(x.org_id) ? x.org_id : rest[0], x.id_hash).run();
   }
   const r = { meta: { changes: ended } };
@@ -1378,11 +1385,24 @@ app.post('/api/members/:userId/logout', async (c) => {
     // 다른 회사에도 있는 사람: 이 회사에 묶인 구독은 지우고, 전 회사 구독은 이 회사 알림만 끊는다
     // 이 회사 알림을 받던 휴대폰(분실폰일 수 있음)의 구독은 통째로 지운다 — 다른 회사 사고도 분실폰에 가지 않게.
     // 로그인이 살아 있는 휴대폰은 앱을 열 때 화면이 남은 회사 목록으로 구독을 다시 등록한다.
-    await c.env.DB.prepare(`DELETE FROM push_subs WHERE user_id=? AND org_id IS NOT NULL AND instr(',' || org_id || ',', ',' || ? || ',')>0`).bind(uid, m.orgId).run();
-    // 메일 로그인 휴대폰(회사 묶임 없는 구독)도 이 회사 알림을 받던 폰이므로 지운다
-    await c.env.DB.prepare(`DELETE FROM push_subs WHERE user_id=? AND org_id IS NULL AND instr(',' || skip_orgs || ',', ',' || ? || ',')=0`).bind(uid, m.orgId).run();
+    for (const o of ctl) {
+      await c.env.DB.prepare(`DELETE FROM push_subs WHERE user_id=? AND org_id IS NOT NULL AND instr(',' || org_id || ',', ',' || ? || ',')>0`).bind(uid, o).run();
+      // 메일 로그인 휴대폰(회사 묶임 없는 구독)도 이 회사 알림을 받던 폰이므로 지운다
+      await c.env.DB.prepare(`DELETE FROM push_subs WHERE user_id=? AND org_id IS NULL AND instr(',' || skip_orgs || ',', ',' || ? || ',')=0`).bind(uid, o).run();
+    }
   }
-  await audit(c.env, m.orgId, c.get('me').id, 'member.logout', uid, `${r.meta.changes}개`);
+  await audit(c.env, m.orgId, c.get('me').id, 'member.logout', uid, `${r.meta.changes}개·회사 ${ctl.size}곳`);
+  return c.json({ ok: true, ended: r.meta.changes, orgs: ctl.size, kept });
+});
+
+// 20회차: 본인이 지금 휴대폰에서 '다른 휴대폰 모두 로그아웃'(소유자 분실폰은 끊어 줄 사람이 없으므로)
+app.post('/api/me/logout-others', async (c) => {
+  const me = c.get('me');
+  const r = await c.env.DB.prepare('DELETE FROM sessions WHERE user_id=? AND id_hash<>?').bind(me.id, c.get('sid')).run();
+  // 알림 구독도 모두 지운다 — 지금 휴대폰은 앱을 열 때 다시 등록된다
+  await c.env.DB.prepare('DELETE FROM push_subs WHERE user_id=?').bind(me.id).run();
+  await c.env.DB.prepare('DELETE FROM handoffs WHERE user_id=?').bind(me.id).run();
+  await audit(c.env, c.get('mem')?.orgId ?? null, me.id, 'me.logout_others', me.id, `${r.meta.changes}개`);
   return c.json({ ok: true, ended: r.meta.changes });
 });
 

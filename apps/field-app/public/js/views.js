@@ -71,6 +71,7 @@ export async function viewMe() {
     ${standalone ? '' : `<div class="card"><b>휴대폰 홈 화면에 설치</b><p class="meta">아이폰: 사파리 아래 공유 버튼 → "홈 화면에 추가". 안드로이드: 크롬 메뉴(⋮) → "앱 설치" 또는 "홈 화면에 추가". 설치하면 앱처럼 열리고, 연결이 끊겨도 일보를 보관했다가 보냅니다. 설치한 앱을 처음 열면 아래 [코드 받기]의 코드를 넣으세요(10분).</p><div class="btns"><button id="hof" class="small">코드 받기</button></div><p id="hoc" class="ok"></p>${S.install ? '<div class="btns"><button id="ins" class="main">지금 설치</button></div>' : ''}</div>`}
     <div class="card note" id="fl" hidden></div>
     <div class="card"><b>휴대폰 알림</b><p class="meta" id="pst">확인 중…</p><div class="btns" id="pbt"></div></div>
+    <div class="card"><b>휴대폰을 잃어버렸을 때</b><p class="meta">이 휴대폰만 남기고 다른 휴대폰·브라우저의 로그인과 알림을 모두 끊습니다.</p><div class="btns"><button id="lox" class="small">다른 휴대폰 모두 로그아웃</button></div></div>
     <div class="btns"><button id="lo" class="stop">로그아웃</button></div>`;
   // 서버가 거절해 휴대폰에 남은 글(현장 종료 등): 복사해서 관리자에게, 다 보냈으면 지우기
   outbox.all().then((all) => {
@@ -91,6 +92,7 @@ export async function viewMe() {
   $('#og')?.addEventListener('change', async (e) => { await api('POST', '/api/me/org', { orgId: e.target.value }); await loadMe(); location.hash = ''; route(); });
   $('#ins')?.addEventListener('click', async () => { S.install.prompt(); S.install = null; });
   $('#hof')?.addEventListener('click', async () => { try { const r = await api('POST', '/api/auth/handoff'); $('#hoc').textContent = `코드: ${r.code} (10분 안에 설치한 앱에서 넣기)`; } catch (er) { toast(er.message); } });
+  $('#lox').addEventListener('click', async () => { if (!confirm('이 휴대폰만 남기고 다른 곳의 로그인을 모두 끊을까요?')) return; try { const r = await api('POST', '/api/me/logout-others'); toast(`다른 로그인 ${r.ended}곳을 끊었습니다.`); } catch (e) { toast(e.message); } });
   $('#lo').addEventListener('click', () => { if (S.me.email.endsWith('@link.local') && !confirm('로그아웃하면 관리자에게 새 링크를 받아야 다시 들어옵니다. 로그아웃할까요?')) return; logout(); });
 }
 

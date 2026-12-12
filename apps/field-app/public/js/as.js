@@ -1,5 +1,5 @@
 // AS 방문 한 화면: 방문 한 건 = 카드 하나. 장소 고르고, 말하고, 결과 누르고, 서명 받고 "저장하고 다음".
-import { $, esc, api, store, mine, toast, today, addDay, nowHM, uid, writable, sendOrKeep, shrinkPhoto, attachMic, V } from './core.js';
+import { $, esc, api, store, mine, toast, today, addDay, nowHM, uid, writable, sendOrKeep, keptLine, shrinkPhoto, attachMic, V } from './core.js';
 import { findSensitiveDetail, maskSensitive, autoTags } from '../lib/rules.js';
 
 const RESULT = [['done', '완료'], ['revisit', '재방문'], ['quote', '견적']];
@@ -92,14 +92,15 @@ export async function viewAS(site) {
 
   async function loadToday() {
     const box = $('#todayBox');
+    const kept = await keptLine();
     try {
       const rows = await api('GET', `/api/dailies?mine=1&site=${encodeURIComponent(site.id)}&from=${today()}&to=${today()}&limit=1`);
-      if (!rows[0]) { box.innerHTML = '<span class="meta">오늘 방문 기록이 아직 없습니다.</span>'; return; }
+      if (!rows[0]) { box.innerHTML = kept + '<span class="meta">오늘 방문 기록이 아직 없습니다.</span>'; return; }
       const { visits } = await api('GET', `/api/dailies/${rows[0].id}/photos`);
       const n = (r) => visits.filter((v) => v.result === r).length;
-      box.innerHTML = `<div class="row"><b>오늘 방문 ${visits.length}건</b><span class="meta">완료 ${n('done')} · 재방문 ${n('revisit')} · 견적 ${n('quote')}</span></div>
+      box.innerHTML = kept + `<div class="row"><b>오늘 방문 ${visits.length}건</b><span class="meta">완료 ${n('done')} · 재방문 ${n('revisit')} · 견적 ${n('quote')}</span></div>
         <div class="lines">${visits.slice(-3).map((v) => `<div>${esc(v.arrivedAt)} ${esc(v.place)} · ${esc(RESULT.find((x) => x[0] === v.result)?.[1] || '')}</div>`).join('')}</div>`;
-    } catch { box.innerHTML = '<span class="meta">연결이 없어 오늘 기록을 못 불러왔습니다. 저장하면 휴대폰에 보관했다가 보냅니다.</span>'; }
+    } catch { box.innerHTML = kept + '<span class="meta">연결이 없어 오늘 기록을 못 불러왔습니다. 저장하면 휴대폰에 보관했다가 보냅니다.</span>'; }
   }
   loadToday();
 
