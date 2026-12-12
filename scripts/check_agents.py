@@ -37,7 +37,7 @@ def front_matter(text):
 
 def main():
     errors = []
-    files = sorted(p for p in DIR.glob("0[1-9]-*.md"))
+    files = sorted(p for p in DIR.glob("[0-9][0-9]-*.md") if not p.name.startswith("00-"))
     names = set()
     for p in files:
         text = p.read_text(encoding="utf-8")
