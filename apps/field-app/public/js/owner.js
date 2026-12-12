@@ -7,10 +7,11 @@ const KST = () => new Date(Date.now() + 9 * 36e5).toISOString().slice(5, 10).rep
 
 function row(b) {
   const bad = b.safety ? 'hot' : (b.req || b.delay) ? 'warn' : !b.wrote ? 'idle' : 'ok';
-  const chips = [b.safety ? `<span class="tag hot">안전 ${b.safety}</span>` : '', b.req ? `<span class="tag pending">요청 ${b.req}</span>` : '', b.delay ? '<span class="tag pending">지연</span>' : '', !b.wrote ? '<span class="tag">일보 없음</span>' : ''].join('');
+  const chips = [b.safety ? `<span class="tag hot">안전 ${b.safety}</span>` : '', b.req ? `<span class="tag pending">요청 ${b.req}</span>` : '', b.delay ? '<span class="tag pending">지연</span>' : '', !b.wrote ? '<span class="tag">일보 없음</span>' : '', b.pre ? '<span class="tag">소장 확정 전</span>' : '', b.proxy ? '<span class="tag pending">대신확정</span>' : '', b.reportState === 'returned' ? '<span class="tag pending">반려됨</span>' : ''].join('');
   const who = b.who.length ? esc(b.who.slice(0, 3).join(', ')) + (b.who.length > 3 ? ` 외 ${b.who.length - 3}` : '') : '';
   const inner = `<span class="dot ${bad}"></span><div class="bd"><div class="bh"><b>${esc(b.name)}</b>${chips}</div>
-    <div class="meta">${who ? who + ' · ' : ''}${esc(b.line || (b.wrote ? '' : '오늘 올라온 일보 없음'))}</div></div>`;
+    <div class="meta">${b.people ? b.people + '명 · ' : ''}${who ? who + ' · ' : ''}${esc(b.line || (b.wrote ? '' : '오늘 올라온 일보 없음'))}</div></div>`;
+  if (b.reportId) return `<a class="brow ${bad}" href="#sr-${esc(b.reportId)}">${inner}</a>`;
   return b.dailyId ? `<a class="brow ${bad}" href="#d-${esc(b.dailyId)}">${inner}</a>` : `<div class="brow ${bad}">${inner}</div>`;
 }
 
@@ -41,6 +42,11 @@ export async function viewOverview() {
   }).join('') || '<p class="empty">맡은 회사가 없습니다.</p>'}
   <p class="meta center">현장 이름을 누르면 오늘 일보 원문과 피드백 칸이 나옵니다. 전체 기록은 아래 [기록].${isAdmin() ? ' <a href="#ops">운영 화면 →</a>' : ''}</p>`;
   ordersBox($('#ordBox'));
+  if (isAdmin() && !fin) api('GET', '/api/site-reports?state=confirmed').then((r) => {
+    const list = Array.isArray(r) ? r : [];
+    if (!list.length) return;
+    $('#ordBox').insertAdjacentHTML('afterend', `<div class="card orders"><b>운영 확정 기다리는 현장 일보 ${list.length}건</b>${list.slice(0, 10).map((x) => `<p><a href="#sr-${esc(x.id)}">${esc(x.day.slice(5))} ${esc(x.site || '')} · ${esc(x.boss || '')}${x.people ? ' · ' + x.people + '명' : ''}</a></p>`).join('')}</div>`);
+  }).catch(() => {});
   $('#pon')?.addEventListener('click', async () => { try { await pushOn(); viewOverview(); } catch (e) { toast(e.message); } });
   V.querySelectorAll('[data-lv]').forEach((b) => b.addEventListener('click', () => { store.set(mine('level'), b.dataset.lv); viewOverview(); }));
 }
@@ -78,6 +84,7 @@ export async function viewOrders() {
     <textarea id="otext" maxlength="300" placeholder="예: 내일 오전 10시 감리 점검, 3층 개구부 덮개 다시 확인"></textarea>
     <div class="seg" id="odue"><button type="button" data-d="${t0}" class="on">오늘까지</button><button type="button" data-d="${t1}">내일까지</button><input type="date" id="odd" min="${t0}"></div>
     <input id="osaid" maxlength="40" placeholder="말로 한 지시를 대신 올릴 때: 지시한 분 (예: 대표)">
+    <label class="meta"><input type="checkbox" id="ourg"> 긴급 안전·작업중지 (반장까지 바로, 소장에게도 알림)</label>
     <button class="main">보내기</button>
   </form>
   <h2>보낸 지시</h2>
@@ -93,7 +100,7 @@ export async function viewOrders() {
   $('#odd').addEventListener('change', (e) => { if (e.target.value) { due = e.target.value; $('#odue').querySelectorAll('button').forEach((x) => x.classList.remove('on')); } });
   $('#of').addEventListener('submit', async (e) => {
     e.preventDefault();
-    try { const r = await api('POST', '/api/orders', { text: $('#otext').value, siteId: $('#osite').value, due, saidBy: $('#osaid').value }); toast(`${r.recipients}명에게 보냈습니다. 답이 없으면 1시간 뒤·다음 날 아침 다시 알립니다.`); viewOrders(); }
+    try { const r = await api('POST', '/api/orders', { text: $('#otext').value, siteId: $('#osite').value, due, saidBy: $('#osaid').value, urgent: $('#ourg').checked }); toast(`${r.recipients}명에게 보냈습니다. 답이 없으면 1시간 뒤·다음 날 아침 다시 알립니다.`); viewOrders(); }
     catch (er) { toast(er.message); }
   });
 }

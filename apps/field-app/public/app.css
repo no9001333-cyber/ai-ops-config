@@ -128,3 +128,11 @@ a.btn{display:inline-flex;align-items:center;min-height:44px;padding:0 16px;bord
 .ord .btns{margin-top:6px}
 .ocnt{margin:4px 0}
 .card.done{opacity:.65}
+a.chip{flex:none;display:inline-flex;align-items:center;min-height:36px;padding:0 12px;border:1px solid #ccc;border-radius:99px;font-size:14px;text-decoration:none;color:inherit}
+a.chip[aria-pressed=true]{background:var(--dark);color:#fff;border-color:var(--dark)}
+span.chip{display:inline-block;padding:1px 8px;border-radius:99px;font-size:12px;background:#eee;margin-left:4px}
+span.chip.warn{background:#fde2c8}
+table.mini{width:100%;border-collapse:collapse;font-size:15px}
+table.mini td{padding:6px 4px;border-top:1px solid #eee}
+table.mini td:last-child{text-align:right}
+.warn{color:#b45309}

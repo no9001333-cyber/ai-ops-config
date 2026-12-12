@@ -24,6 +24,7 @@ export async function viewField(site) {
     <p class="hint due">오전 9시까지 한 번에: 어제 계획 · 오늘 진행 · 오늘 어디서 무엇을</p>
     <div id="ybox" class="qrow" hidden><span class="ql">어제 계획</span><span class="chips" id="yplan"><button type="button" data-v="계획대로">계획대로</button><button type="button" data-v="일부만">일부만</button><button type="button" data-v="못 함">못 함</button></span><div class="meta" id="yline"></div></div>
     <div class="qrow"><span class="ql">오늘 진행</span><span class="chips" id="prog"><button type="button" data-v="정상">정상</button><button type="button" data-v="날씨로 지연">날씨로 지연</button><button type="button" data-v="돌발·중지">돌발·중지</button></span></div>
+    <div class="qrow"><span class="ql">오늘 인원</span><input id="ppl" type="number" inputmode="numeric" min="1" max="500" placeholder="명" style="width:90px;min-height:40px;font-size:16px"> <span class="meta">우리 반·우리 팀 오늘 나온 사람 수</span></div>
     <div class="inputrow">
       <textarea id="raw" maxlength="4000" aria-label="오늘 어디서 무엇을" placeholder="오늘 어디서 무엇을 하는지 마이크를 누르고 말하세요.&#10;예: 101동 3층 입선, 통신 3명 전기 4명, 필요: UTP 2박스."></textarea>
       <button type="button" id="mic" class="mic" aria-label="말로 입력" aria-pressed="false"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3"/></svg></button>
@@ -133,7 +134,7 @@ export async function viewField(site) {
     try {
       let phone = 0, server = 0;
       if (text) {
-        const r = await sendOrKeep('daily', { siteId: site.id, day, raw: text, tags: [...sendTags], clientId: uid() });
+        const r = await sendOrKeep('daily', { siteId: site.id, day, raw: text, tags: [...sendTags], people: Math.min(500, Math.max(0, parseInt($('#ppl')?.value, 10) || 0)) || undefined, clientId: uid() });
         r.saved === 'phone' ? phone++ : server++;
       }
       for (const p of photos) {

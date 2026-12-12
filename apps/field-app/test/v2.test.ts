@@ -40,7 +40,7 @@ async function setup(name = '시험건설') {
 }
 async function invite(by: Client, email: string, role: string, siteIds: string[] = []) {
   const r = await by.call('POST', '/api/invites', { email, role, siteIds });
-  const token = new URL(r.data.link).searchParams.get('invite')!;
+  if (!r.data?.link) throw new Error(JSON.stringify(r.data)); const token = new URL(r.data.link).searchParams.get('invite')!;
   return new Client(email).login(token);
 }
 const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
@@ -235,7 +235,7 @@ describe('링크 로그인은 그 회사 하나로 묶인다(남의 계정 가�
     const atk = await new Client('evil@x.kr').login();
     const evilOrg = (await atk.call('POST', '/api/orgs', { name: '가짜회사' })).data.orgId;
     const r = await atk.call('POST', '/api/invites', { email: 'boss@co.kr', role: 'viewer', siteIds: [] });
-    const token = new URL(r.data.link).searchParams.get('invite')!;
+    if (!r.data?.link) throw new Error(JSON.stringify(r.data)); const token = new URL(r.data.link).searchParams.get('invite')!;
     const victim = new Client('boss@co.kr');
     // 14회차: 다른 회사에 있는 사람의 이메일 링크로는 아예 못 들어온다(본인 로그인 상태에서만 합류)
     expect((await victim.call('POST', '/api/auth/link', { invite: token })).status).toBe(403);
@@ -249,7 +249,7 @@ describe('링크 로그인은 그 회사 하나로 묶인다(남의 계정 가�
     const { owner, org } = await setup();
     const r = await owner.call('POST', '/api/invites', { email: 'boss@co.kr', role: 'member', siteIds: [] });
     if (r.status === 200) {
-      const token = new URL(r.data.link).searchParams.get('invite')!;
+      if (!r.data?.link) throw new Error(JSON.stringify(r.data)); const token = new URL(r.data.link).searchParams.get('invite')!;
       await new Client('boss@co.kr').call('POST', '/api/auth/link', { invite: token });
     }
     const me = (await owner.call('GET', '/api/me')).data;
@@ -272,7 +272,7 @@ describe('링크 세션은 자기 로그인 링크로 묶임을 풀 수 없다',
   it('묶인 관리자가 자기 로그인 링크를 만들면 403', async () => {
     const { owner } = await setup();
     const r = await owner.call('POST', '/api/invites', { email: 'adm@co.kr', role: 'admin', siteIds: [] });
-    const token = new URL(r.data.link).searchParams.get('invite')!;
+    if (!r.data?.link) throw new Error(JSON.stringify(r.data)); const token = new URL(r.data.link).searchParams.get('invite')!;
     const adm = new Client('adm@co.kr');
     await adm.call('POST', '/api/auth/link', { invite: token });
     const me = (await adm.call('GET', '/api/me')).data;
@@ -351,6 +351,59 @@ describe('내려가는 지시', () => {
     expect(labels).toEqual(expect.arrayContaining(['feedback']));
     // 기한은 오늘 이전 안 됨
     expect((await owner.call('POST', '/api/orders', { text: 'y', due: addDays(TODAY, -1) })).status).toBe(400);
+  });
+});
+
+describe('지휘 계통: 반장 → 소장 → 운영 → 대표', () => {
+  it('반장 글은 소장만 보고, 소장이 현장 일보 1장 확정(사고 줄은 지워도 남음), 운영 확정, 지시는 소장 거쳐 반장에게', async () => {
+    const { owner, s1 } = await setup('계통');
+    const boss = await invite(owner, 'sojang@co.kr', 'member', [s1]);
+    const c1 = await invite(owner, 'c1@co.kr', 'member', [s1]);
+    const c2 = await invite(owner, 'c2@co.kr', 'member', [s1]);
+    const [bossId, c1Id, c2Id] = await Promise.all([boss, c1, c2].map(async (x) => (await x.call('GET', '/api/me')).data.me.id));
+    await owner.call('PATCH', `/api/sites/${s1}/members/${bossId}`, { canApprove: true });
+    expect((await boss.call('PATCH', `/api/site/${s1}/crew/${c1Id}`, { crew: '통신1반' })).status).toBe(200);
+    await boss.call('PATCH', `/api/site/${s1}/crew/${c2Id}`, { crew: '전기반' });
+    expect((await c1.call('GET', `/api/site/${s1}/today`)).status).toBe(403); // 반장은 현장 운영 못 들어감
+    await c1.call('POST', '/api/dailies', { siteId: s1, raw: '오늘 진행: 정상\n101동 입선\n3층 개구부에서 추락할 뻔함', people: 6 });
+    await c2.call('POST', '/api/dailies', { siteId: s1, raw: '오늘 진행: 정상\n분전반 설치', people: 4 });
+    // 다른 반 일보는 안 보임
+    const seen = (await c2.call('GET', '/api/dailies')).data;
+    const items = Array.isArray(seen) ? seen : seen.items;
+    expect(items.length).toBe(1);
+    expect(items.every((d: any) => d.authorId === c2Id)).toBe(true);
+    expect((await boss.call('GET', '/api/dailies')).data.length ?? (await boss.call('GET', '/api/dailies')).data.items.length).toBeGreaterThanOrEqual(2);
+    const t = (await boss.call('GET', `/api/site/${s1}/today`)).data;
+    expect(t.people).toBe(10);
+    expect(t.byCrew.map((x: any) => x.crew).sort()).toEqual(['전기반', '통신1반']);
+    expect(t.draft).toContain('개구부');
+    // 소장이 사고 줄을 지우고 확정해도 원문이 남음
+    const rp = await boss.call('POST', `/api/site/${s1}/report`, { raw: '101동 입선, 분전반 설치 정상', people: 10 });
+    expect(rp.data.kept).toBe(1);
+    const t2 = (await boss.call('GET', `/api/site/${s1}/today`)).data;
+    expect(t2.report.raw).toContain('[원문 통신1반]');
+    // 운영 목록 → 확정 → 대표 판에 현장당 1건
+    const list = (await owner.call('GET', '/api/site-reports?state=confirmed')).data;
+    expect(list.length).toBe(1);
+    expect((await boss.call('POST', `/api/site-reports/${list[0].id}/review`, { action: 'approve' })).status).toBe(403);
+    expect((await owner.call('POST', `/api/site-reports/${list[0].id}/review`, { action: 'approve' })).status).toBe(200);
+    expect((await boss.call('POST', `/api/site/${s1}/report`, { raw: '고침' })).status).toBe(400); // 확정 뒤 잠김
+    const ov = (await owner.call('GET', '/api/overview?level=final')).data;
+    const row = ov.orgs[0].board.find((b: any) => b.reportId === list[0].id);
+    expect(row.people).toBe(10);
+    expect(row.safety).toBeGreaterThan(0);
+    // 지시: 현장 지시는 소장만 받고, 소장이 반장에게 전달
+    const o = (await owner.call('POST', '/api/orders', { text: '내일 자재 반입 동선 확인', siteId: s1 })).data;
+    expect(o.recipients).toBe(1);
+    expect((await c1.call('GET', '/api/orders/inbox')).data.open.length).toBe(0);
+    const bo = (await boss.call('GET', '/api/orders/inbox')).data.open[0];
+    expect((await c1.call('POST', `/api/orders/${bo.id}/forward`)).status).toBe(404);
+    const fw = (await boss.call('POST', `/api/orders/${bo.id}/forward`)).data;
+    expect(fw.recipients).toBe(2);
+    expect((await c1.call('GET', '/api/orders/inbox')).data.open.length).toBe(1);
+    // 긴급 안전은 현장 전원에게 바로
+    const u = (await owner.call('POST', '/api/orders', { text: '타워크레인 작업 중지', siteId: s1, urgent: true })).data;
+    expect(u.recipients).toBe(3);
   });
 });
 
@@ -445,7 +498,7 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
     const { owner, s1 } = await setup();
     const r = await owner.call('POST', '/api/invites', { name: '김반장', title: '반장', role: 'member', siteIds: [s1] });
     expect(r.status).toBe(200);
-    const token = new URL(r.data.link).searchParams.get('invite')!;
+    if (!r.data?.link) throw new Error(JSON.stringify(r.data)); const token = new URL(r.data.link).searchParams.get('invite')!;
     const w = new Client('x');
     expect((await w.call('POST', '/api/auth/link', { invite: token })).status).toBe(200);
     const me = (await w.call('GET', '/api/me')).data;

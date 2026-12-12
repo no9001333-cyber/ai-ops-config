@@ -40,6 +40,8 @@ export const isAdmin = () => S.org && (S.org.role === 'owner' || S.org.role === 
 export const isOwner = () => S.org && S.org.role === 'owner';
 export const writable = () => S.sites.filter((s) => s.canWrite);
 export const canApproveAny = () => isAdmin() || S.sites.some((s) => s.canApprove);
+// 현장 책임자(소장): 관리자가 아니면서 현장 승인자인 현장 — 처리함 대신 '현장 운영' 한 화면
+export const bossSites = () => (isAdmin() ? [] : S.sites.filter((s) => s.canApprove));
 
 export async function loadMe() {
   try { const d = await api('GET', '/api/me'); S.me = d.me; if (d.me) store.set('lastUser', d.me.id); S.org = d.org; S.orgs = d.orgs; S.ai = d.aiEnabled; document.title = d.appName; $('#appTitle').textContent = d.appName; }
@@ -67,6 +69,7 @@ const ICON = {
   inbox: '<svg viewBox="0 0 24 24"><path d="M4 13l3-8h10l3 8v6H4zM4 13h5l1 2h4l1-2h5"/></svg>',
   list: '<svg viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg>',
   admin: '<svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-4 4-6 8-6s7 2 8 6"/></svg>',
+  site: '<svg viewBox="0 0 24 24"><path d="M3 21h18M5 21V9l7-5 7 5v12M9 21v-6h6v6"/></svg>',
   orders: '<svg viewBox="0 0 24 24"><path d="M3 10v4h4l6 5V5L7 10zM16 9a4 4 0 010 6M18.5 6.5a8 8 0 010 11"/></svg>',
 };
 // 보고 화면(소유자 기본): 현장 판·기록 두 개만. 운영 화면은 [운영 화면]으로 따로.
@@ -75,7 +78,8 @@ export function tabsFor() {
   const t = [];
   if (reportMode()) return [['home', '현장'], ['orders', '지시'], ['list', '기록']];
   if (isAdmin()) t.push(['report', '보고 화면']);
-  if (canApproveAny()) t.push(['inbox', '처리함']);
+  if (bossSites().length) t.push(['site', '현장 운영']);
+  else if (canApproveAny()) t.push(['inbox', '처리함']);
   if (writable().length) t.push(['write', isAdmin() ? '쓰기' : '오늘 일보']);
   t.push(['list', '일보']);
   t.push(isAdmin() ? ['admin', '관리'] : ['me', '내 정보']);
@@ -84,6 +88,7 @@ export function tabsFor() {
 export function homeTab() {
   if (reportMode()) return 'home';
   if (isAdmin()) return 'inbox';
+  if (bossSites().length) return 'site';
   if (writable().length) return 'write';
   return 'list';
 }
@@ -119,7 +124,7 @@ export async function route() {
   const [name, ...rest] = h.split('-');
   const arg = rest.join('-');
   if (name === 'ops' || name === 'report') { store.set(mine('mode'), name); location.replace('#' + (name === 'ops' ? (canApproveAny() ? 'inbox' : 'admin') : 'home')); return; }
-  const tab = name === 'd' ? 'list' : name === 'q' || name === 'go' ? 'home' : name;
+  const tab = name === 'd' ? 'list' : name === 'q' || name === 'go' ? 'home' : name === 'sr' ? (isAdmin() ? 'home' : 'site') : name;
   renderNav(tab);
   try {
     if (name === 'write') {
@@ -132,6 +137,8 @@ export async function route() {
     if (name === 'home' && isAdmin()) return (await load('owner')).viewOverview();
     if (name === 'orders' && isAdmin()) return (await load('owner')).viewOrders();
     if (name === 'inbox' && canApproveAny()) return (await load('inbox')).viewInbox();
+    if (name === 'site' && (isAdmin() || bossSites().length)) return (await load('boss')).viewSite(arg || bossSites()[0]?.id || '');
+    if (name === 'sr') return (await load('boss')).viewReport(arg);
     if (name === 'd') return (await load('views')).viewDaily(arg);
     if (name === 'admin' && isAdmin()) return (await load('admin')).viewAdmin(arg || 'members');
     if (name === 'me') return (await load('views')).viewMe();
