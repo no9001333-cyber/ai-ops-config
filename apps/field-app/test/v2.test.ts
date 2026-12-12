@@ -428,6 +428,24 @@ describe('1인 현장', () => {
   });
 });
 
+describe('운영 허가 대장', () => {
+  it('관리자만 보고, 본사 운영·소장 목록과 주간 확인 기록', async () => {
+    const { owner, s1 } = await setup('대장');
+    const adm = await invite(owner, 'ops1@co.kr', 'admin');
+    const so = await invite(owner, 'so1@co.kr', 'member', [s1]);
+    const soId = (await so.call('GET', '/api/me')).data.me.id;
+    await owner.call('PATCH', `/api/sites/${s1}/members/${soId}`, { canApprove: true });
+    expect((await so.call('GET', '/api/grants')).status).toBe(403);
+    let g = (await adm.call('GET', '/api/grants')).data;
+    expect(g.ops.length).toBe(2);
+    expect(g.bosses.map((x: any) => x.site)).toEqual(['A현장']);
+    expect(g.checked).toBe(null);
+    await adm.call('POST', '/api/grants/checked');
+    g = (await owner.call('GET', '/api/grants')).data;
+    expect(g.checked.at).toBeTruthy();
+  });
+});
+
 describe('세정 베타 보완: 결정권·팀 승인', () => {
   it('소유자는 계열사 대표를 소유자로 초대해 그 회사 안건을 직접 결정하게 한다', async () => {
     const { owner } = await setup();

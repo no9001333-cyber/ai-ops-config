@@ -37,6 +37,7 @@ async function adminMembers(ad) {
     <td style="white-space:nowrap">${m.status === 'active' && m.id !== S.me.id && roles.includes(m.role) ? `<select data-role aria-label="등급">${roles.map((r) => `<option value="${r}" ${r === m.role ? 'selected' : ''}>${ROLE[r]}</option>`).join('')}</select>` : ROLE[m.role]}</td>
     <td><div style="display:flex;flex-direction:column;gap:4px;align-items:flex-end">${m.status === 'active' && (m.id === S.me.id || roles.includes(m.role)) ? '<button class="small" data-ln style="white-space:nowrap">링크</button> ' : ''}${m.status === 'active' && m.id !== S.me.id && roles.includes(m.role) ? '<button class="small" data-lo style="white-space:nowrap">로그인 끊기</button><button class="small stop" data-rm>빼기</button>' : ''}</div></td></tr>`).join('')}</tbody></table>
   ${invites.length ? `<h3>사용 전 초대</h3>${invites.map((i) => `<div class="meta" data-k="${esc(i.k)}" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">${esc(i.name || (i.email.endsWith("@link.local") ? "링크" : i.email))} · ${ROLE[i.role]} · ${i.used_at ? '들어옴(하루 안 다시 누르기 가능)' : esc(i.expires_at.slice(0, 10)) + '까지'} <button class="small" data-rn>새 링크</button><button class="small stop" data-cx>취소</button></div>`).join('')}` : ''}`;
+  grantsCard(ad);
   ad.querySelectorAll('[data-k] button').forEach((b) => b.addEventListener('click', async () => {
     const row = b.closest('[data-k]');
     try {
@@ -180,3 +181,16 @@ async function decideClick(e, ad) {
   viewDecide(ad);
 }
 
+
+// 운영 허가 대장: 본사 운영은 한 사람씩 허가·기록, 소장은 자기 현장만. 일주일 넘게 확인 안 하면 노란 표시
+async function grantsCard(ad) {
+  let g; try { g = await api('GET', '/api/grants'); } catch { return; }
+  const old = !g.checked || Date.now() - new Date(g.checked.at).getTime() > 7 * 864e5;
+  const d = (x) => x ? new Date(new Date(x).getTime() + 9 * 36e5).toISOString().slice(5, 10).replace('-', '/') : '';
+  ad.insertAdjacentHTML('afterbegin', `<details class="card${old ? ' orders' : ''}"><summary><b>운영 허가 대장</b> <span class="meta">본사 운영 ${g.ops.length}명 · 소장 ${g.bosses.length}명${g.checked ? ` · 확인 ${d(g.checked.at)} ${esc(g.checked.by)}` : ' · 확인 기록 없음'}</span></summary>
+    <p class="meta">본사 운영(관리자·소유자)은 한 사람씩 허가합니다. 소장은 자기 현장 운영 화면만 들어갑니다. 매주 한 번 보고 [확인했음]을 눌러 주세요.</p>
+    <table class="mini">${g.ops.map((x) => `<tr><td>${esc(x.name)}</td><td>${ROLE[x.role]}</td><td class="meta">${d(x.at)}${x.byName ? ' · ' + esc(x.byName) : ''}</td></tr>`).join('')}</table>
+    ${g.bosses.length ? `<p class="meta" style="margin-top:6px">현장 소장</p><table class="mini">${g.bosses.map((x) => `<tr><td>${esc(x.name)}</td><td colspan="2">${esc(x.site)}</td></tr>`).join('')}</table>` : ''}
+    <div class="btns"><button class="small" id="gchk">확인했음</button></div></details>`);
+  $('#gchk')?.addEventListener('click', async () => { try { await api('POST', '/api/grants/checked'); toast('확인을 기록했습니다.'); adminMembers(ad); } catch (e) { toast(e.message); } });
+}

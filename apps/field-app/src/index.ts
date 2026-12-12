@@ -852,6 +852,23 @@ app.post('/api/orders/:id/forward', async (c) => {
   return c.json({ ok: true, ...r });
 });
 
+// ───────── 운영 허가 대장: 본사 운영(관리자·소유자)과 현장 소장(승인권)을 한 장에. 누가·언제·누가 줬는지, 매주 확인 ─────────
+app.get('/api/grants', async (c) => {
+  const m = mem(c, 'admin');
+  const ops = (await c.env.DB.prepare(`SELECT u.id, u.name, mm.role,
+      (SELECT a.at FROM audit a WHERE a.org_id=mm.org_id AND a.target=u.id AND a.action IN ('member.role','member.join','auth.link') ORDER BY a.id DESC LIMIT 1) AS at,
+      (SELECT g.name FROM audit a JOIN users g ON g.id=a.user_id WHERE a.org_id=mm.org_id AND a.target=u.id AND a.action='member.role' ORDER BY a.id DESC LIMIT 1) AS byName
+    FROM members mm JOIN users u ON u.id=mm.user_id WHERE mm.org_id=? AND mm.status='active' AND mm.role IN ('owner','admin') ORDER BY mm.role DESC, u.name`).bind(m.orgId).all<any>()).results;
+  const bosses = (await c.env.DB.prepare(`SELECT u.id, u.name, s.name AS site FROM site_members sm JOIN sites s ON s.id=sm.site_id AND s.org_id=? AND s.state='active' JOIN users u ON u.id=sm.user_id JOIN members mm ON mm.org_id=s.org_id AND mm.user_id=u.id AND mm.status='active' AND mm.role IN ('member','viewer') WHERE sm.can_approve=1 ORDER BY s.name, u.name`).bind(m.orgId).all<any>()).results;
+  const checked = await c.env.DB.prepare(`SELECT a.at, u.name FROM audit a LEFT JOIN users u ON u.id=a.user_id WHERE a.org_id=? AND a.action='grants.checked' ORDER BY a.id DESC LIMIT 1`).bind(m.orgId).first<any>();
+  return c.json({ ops, bosses, checked: checked ? { at: checked.at, by: checked.name || '' } : null });
+});
+app.post('/api/grants/checked', async (c) => {
+  const m = mem(c, 'admin');
+  await audit(c.env, m.orgId, c.get('me').id, 'grants.checked', '', '');
+  return c.json({ ok: true });
+});
+
 // ───────── 1인 현장: 현장 사람이 한 명뿐이면 그 사람이 소장 겸 작업자. 일보를 올리면 그대로 현장 일보로 확정돼 같은 계통(운영→대표)으로 올라간다 ─────────
 async function siteHeadcount(env: Env, orgId: string, siteId: string) {
   const r = await env.DB.prepare(`SELECT COUNT(*) AS n FROM site_members sm JOIN members mm ON mm.org_id=? AND mm.user_id=sm.user_id AND mm.status='active' AND mm.role IN ('member','admin','owner') WHERE sm.site_id=?`).bind(orgId, siteId).first<any>();
