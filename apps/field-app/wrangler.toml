@@ -1,0 +1,25 @@
+name = "field-app"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "field_app"
+database_id = "LOCAL_ONLY_REPLACE_ON_DEPLOY"
+migrations_dir = "migrations"
+
+[vars]
+APP_NAME = "현장일보"
+AI_MODEL = "claude-opus-5-5"
+DEV_MODE = "0"
+# 비밀값은 wrangler secret put 으로만 넣는다: ANTHROPIC_API_KEY, OTP_PEPPER, RESEND_API_KEY, MAIL_FROM
+
+# 알림 예약: 30분마다 깨어나 한국 시각표대로(src/alerts.ts SCHEDULE: 16:30 현장 독촉·17:30 운영 독촉·18:30 책임자 보고·07:30 운영 마지막 독촉·08:00 대표 보고)
+[triggers]
+crons = ["*/30 * * * *"]
