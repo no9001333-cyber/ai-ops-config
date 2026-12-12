@@ -3,14 +3,15 @@ import { $, esc, api, S, toast, isAdmin, renderNav, V } from './core.js';
 
 const REASONS = ['사진 필요', '인원 빠짐', '위치 불명확', '내일 계획 빠짐', '다시 확인'];
 
-let ALL = false; // 관리자는 기본 '내 현장'(배정이 없으면 서버가 전체를 줌), 한 번 눌러 전체
+let ALL = null; // 소유자(대표)는 기본 '회사 전체'(한 장·배지 숫자와 같게), 관리자는 '내 현장' // 관리자는 기본 '내 현장'(배정이 없으면 서버가 전체를 줌), 한 번 눌러 전체
 export async function viewInbox() {
+  if (ALL === null) ALL = !!(S.org && S.org.role === 'owner');
   V.innerHTML = '<p class="empty">불러오는 중…</p>';
   const qs = isAdmin() && !ALL ? '?mine=1' : '';
   const [rows, cnt] = await Promise.all([api('GET', '/api/inbox' + qs), api('GET', '/api/inbox/count' + qs).catch(() => null)]);
   const total = Math.max(cnt?.total ?? rows.length, rows.length);
   S.badge = total; renderNav('inbox');
-  const plain = rows.filter((r) => !r.tags.length);
+  const plain = rows.filter((r) => !r.tags.length).slice(0, 200);
   V.innerHTML = `<div class="read"><div><b class="${total ? 'hot' : ''}">${total}</b><span>확인할 일보</span></div>
       <div><b class="${rows.some((r) => r.tags.includes('안전')) ? 'hot' : ''}">${rows.filter((r) => r.tags.includes('안전')).length}</b><span>안전 표시</span></div>
       <div><b>${rows.filter((r) => r.tags.includes('요청')).length}</b><span>요청·부족</span></div></div>

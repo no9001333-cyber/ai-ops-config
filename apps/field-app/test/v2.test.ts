@@ -468,7 +468,9 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
     const inA = await new Client('chair@co.kr').login(tok); // A사 화면 로그인
     const cid = (await owner.call('GET', '/api/members')).data.members.find((m: any) => m.email === 'chair@co.kr').id;
     await owner.call('POST', `/api/members/${cid}/logout`);
-    expect((await inA.call('GET', '/api/me')).status).toBe(401);
+    // 19회차: 다른 회사 소유자(회장)는 한 회사 관리자의 끊기로 전 회사 로그아웃되지 않음 — A사만 빠짐
+    const meA = await inA.call('GET', '/api/me');
+    expect(meA.status === 401 || !meA.data.orgs.some((o: any) => o.name === 'A사')).toBe(true);
     expect((await boss2.call('GET', '/api/me')).status).toBe(200); // B사 화면 로그인은 살아 있음
     const orgs = (await boss2.call('GET', '/api/me')).data.orgs;
     const a = orgs.find((o: any) => o.name === 'A사');
@@ -788,6 +790,45 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
     for (const t of ['현관 1‧2‧3‧4 누르면 열림', '현관 ⑴⑵⑶⑷', '통신실 번호 3\\9\\1\\7', 'MDF실 문 세븐 세븐 원 원', '통신실 열하나 스물셋', '공유기 관리자 PW iptime 9090', '공현 번호 4521* 입니다', '반장 원불교 교도', '보조 혈우병 있어서 칼 작업 빼줌', '기사 집행유예 기간이라 해외 출장 못 감', '일당 18만원 현금으로 줌'])
       expect(findSensitive(t).length, t).toBeGreaterThan(0);
     for (const t of ['스님이 하는 절 공사 아님 그냥 고객 집', '우울증 예방 교육 공지(개인 언급 없음)', '성당 리모델링 현장 갔다 와서 견적', '하나 둘 셋 넷 구령 맞춰 들어올림'])
+      expect(findSensitive(t), t).toEqual([]);
+  });
+
+  it('19회차: 재방문 날짜는 번호 아님, 등급 내려 링크 우회 막음, 회장은 한 회사 끊기로 전 회사 로그아웃 안 됨, 퇴사자 구독 지움, 알림 가로채기 409', async () => {
+    const { owner, s1, sa } = await setup('A사');
+    const g = await invite(owner, 'g19@co.kr', 'member', [sa]);
+    const v = await g.call('POST', '/api/visits', { siteId: sa, place: '공동현관 리더기', body: '리더기 불량 부품 주문', result: 'revisit', revisitDay: addDays(TODAY, 2), signer: '관리소', sign: PNG });
+    expect(v.status).toBe(200);
+    expect((await g.call('POST', '/api/dailies', { siteId: sa, raw: `출입구 CCTV ${addDays(TODAY, 3)} 설치 예정` })).status).toBe(200);
+    // 회장(B사 소유자)을 A사에 소유자로
+    const boss = await new Client('ceo19@co.kr').login();
+    await boss.call('POST', '/api/orgs', { name: 'B사' });
+    await owner.call('POST', '/api/invites', { email: 'ceo19@co.kr', role: 'owner' }).then((r) => boss.call('POST', '/api/auth/link', { invite: new URL(r.data.link).searchParams.get('invite') }));
+    const bid = (await owner.call('GET', '/api/members')).data.members.find((m: any) => m.email === 'ceo19@co.kr').id;
+    // 등급을 직원으로 내린 뒤 링크 만들기 → 그래도 403
+    await owner.call('PATCH', `/api/members/${bid}`, { role: 'member' });
+    expect((await owner.call('POST', `/api/members/${bid}/login-link`)).status).toBe(403);
+    await owner.call('PATCH', `/api/members/${bid}`, { role: 'owner' });
+    // A사 소유자가 회장 로그인 끊기 → 회장은 B사로 계속
+    await boss.call('POST', '/api/me/org', { orgId: (await owner.call('GET', '/api/me')).data.org.orgId ?? (await owner.call('GET', '/api/me')).data.org.id });
+    await owner.call('POST', `/api/members/${bid}/logout`);
+    expect((await boss.call('GET', '/api/me')).status).toBe(200);
+    // 퇴사자 구독 지움
+    const w = await invite(owner, 'w19@co.kr', 'member', [s1]);
+    await w.call('POST', '/api/push/subscribe', { endpoint: 'https://fcm.googleapis.com/fcm/send/w19', keys: { p256dh: 'p', auth: 'a' } });
+    const wid = (await owner.call('GET', '/api/members')).data.members.find((m: any) => m.email === 'w19@co.kr').id;
+    await owner.call('DELETE', `/api/members/${wid}`);
+    expect((await env.DB.prepare('SELECT COUNT(*) AS n FROM push_subs WHERE user_id=?').bind(wid).first()).n).toBe(0);
+    // 공용 태블릿: 소유자 구독을 다른 사람이 나중에 로그인해도 못 가로챔
+    await owner.call('POST', '/api/push/subscribe', { endpoint: 'https://fcm.googleapis.com/fcm/send/tab19', keys: { p256dh: 'p', auth: 'a' } });
+    const vw = await invite(owner, 'vw19@co.kr', 'viewer', [s1]);
+    expect((await vw.call('POST', '/api/push/subscribe', { endpoint: 'https://fcm.googleapis.com/fcm/send/tab19', keys: { p256dh: 'p', auth: 'a' } })).status).toBe(409);
+    for (const t of ['OTDR 측정하러 올라간 기사 발판 부러져 2미터 아래로 떨어짐 밑에 사람 없었음', '구청 야간작업 끝나고 다친 거 빼고 특이사항 없음으로 쓰라고 함', '고소작업대 후진하다 직원 발 깔림 뼈 이상 없는지 엑스레이', '혹한에 외부 광 접속 2시간 하고 귀가 하얗게 변해 동상'])
+      expect(autoTags(t), t).toContain('안전');
+    for (const t of ['병원 야간 23시 이후 천장 작업, 분진 차단막 설치', '감전 방지 위해 절연 매트 새로 깔음', '119 안심 출동 서비스 안내문 관리소 전달', '광장 동상 제막식 방송 설치', '자금 감소 우려'])
+      expect(autoTags(t), t).not.toContain('안전');
+    for (const t of ['전산실 번호 5·0·2·7', '강당 무대 뒤 문 칠 삼 하나 다섯', '현관 1;2;3;4', '현관 ㊀㊁㊂㊃', '기계실 4231 열고 들어감', '창고 combo 4-8-2', 'pass 1q2w3e4r', '보조 전자발찌 차고 있음', '반장 심장 스텐트 시술해서 무거운 거 못 듦'])
+      expect(findSensitive(t).length, t).toBeGreaterThan(0);
+    for (const t of ['통신실 1030 입실 1130 퇴실', 'NVR 펌웨어 4.2.1 → 4.3.0', '교실 3-2, 4-1 AP 설치', '공동현관 호출 1203 눌러 세대 통화 시험', '객실 1203 TV 교체', '하나 둘 셋 넷 구령 맞춰 들어올림', `현관 ${addDays(TODAY, 1)} 방문`])
       expect(findSensitive(t), t).toEqual([]);
   });
 
