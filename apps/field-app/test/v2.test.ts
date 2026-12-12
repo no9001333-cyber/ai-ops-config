@@ -446,6 +446,37 @@ describe('운영 허가 대장', () => {
   });
 });
 
+describe('작업자 명부(교육장 등록 → 소장 승인)', () => {
+  it('동의·이수증·신규자 교육 없으면 등록 안 됨, 얼굴 거부는 QR, 소장 승인 = 출입 가능, 반장은 못 들어감', async () => {
+    const { owner, s1 } = await setup('명부');
+    const so = await invite(owner, 'so2@co.kr', 'member', [s1]);
+    const ban = await invite(owner, 'ban2@co.kr', 'member', [s1]);
+    const soId = (await so.call('GET', '/api/me')).data.me.id;
+    await owner.call('PATCH', `/api/sites/${s1}/members/${soId}`, { canApprove: true });
+    const base = { name: '김철수', company: '가나통신', crew: '통신1반', trade: '통신', certNo: 'CW-2026-00123', siteEdu: true, consent: true };
+    expect((await ban.call('POST', `/api/site/${s1}/workers`, base)).status).toBe(403);
+    expect((await so.call('POST', `/api/site/${s1}/workers`, { ...base, consent: false })).status).toBe(400);
+    expect((await so.call('POST', `/api/site/${s1}/workers`, { ...base, certNo: '' })).status).toBe(400);
+    expect((await so.call('POST', `/api/site/${s1}/workers`, { ...base, siteEdu: false })).status).toBe(400);
+    expect((await so.call('POST', `/api/site/${s1}/workers`, { ...base, certNo: '900101-1234567' })).status).toBe(400); // 주민번호 모양 거부
+    const r = (await so.call('POST', `/api/site/${s1}/workers`, base)).data;
+    expect(r.cardNo).toMatch(/^QR-/);
+    expect((await so.call('POST', `/api/site/${s1}/workers`, base)).status).toBe(409);
+    let l = (await so.call('GET', `/api/site/${s1}/workers`)).data;
+    expect([l.allowed, l.pending]).toEqual([0, 1]);
+    expect((await so.call('POST', `/api/workers/${r.id}/approve`)).status).toBe(200);
+    l = (await so.call('GET', `/api/site/${s1}/workers`)).data;
+    expect(l.allowed).toBe(1);
+    // 만료 자격은 승인 불가
+    const x = (await so.call('POST', `/api/site/${s1}/workers`, { ...base, name: '이영희', certNo: 'CW-2026-00999', faceConsent: true, licenseExpiry: addDays(TODAY, -1) })).data;
+    expect(x.cardNo).toBe('');
+    expect((await so.call('POST', `/api/workers/${x.id}/approve`)).status).toBe(400);
+    expect((await so.call('POST', `/api/workers/${r.id}/block`, { reason: '대리 출근 적발' })).status).toBe(200);
+    l = (await so.call('GET', `/api/site/${s1}/workers`)).data;
+    expect([l.allowed, l.blocked, l.pending]).toEqual([0, 1, 1]);
+  });
+});
+
 describe('세정 베타 보완: 결정권·팀 승인', () => {
   it('소유자는 계열사 대표를 소유자로 초대해 그 회사 안건을 직접 결정하게 한다', async () => {
     const { owner } = await setup();

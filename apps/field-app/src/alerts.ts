@@ -175,7 +175,7 @@ export async function scheduled(event: { cron: string; scheduledTime?: number },
   const S = SCHEDULE;
   const job = (async () => {
     await orderRemind(env, 1); // 지시 1차 독촉(1시간 뒤 안 봄)은 30분마다 살핌
-    if (t === S.tbm) await orderFlush(env);
+    if (t === S.tbm) { await rosterSweep(env); await orderFlush(env); }
     if (t === S.fieldRemind) { await fieldRemind(env); await orderRemind(env, 2); }
     if (t === S.crewClose) await bossRemind(env);
     if (t === S.fieldLate) { await fieldRemind(env, true); await bossRemind(env, true); }
@@ -184,4 +184,16 @@ export async function scheduled(event: { cron: string; scheduledTime?: number },
     if (t === S.ceo) { await ceoReport(env); await deadlineAlerts(env); }
   })();
   if (ctx) ctx.waitUntil(job); else await job;
+}
+
+/** 07:00 명부 점검: 자격이 만료된 사람은 출입을 막고(게이트도 이 목록을 따름) 그 현장 소장에게 알림 */
+export async function rosterSweep(env: Env) {
+  const day = kstDay();
+  const rows = (await env.DB.prepare(`SELECT id, org_id, site_id, name, license_expiry FROM workers WHERE state='active' AND license_expiry IS NOT NULL AND license_expiry < ?`).bind(day).all<any>()).results;
+  for (const w of rows) {
+    await env.DB.prepare(`UPDATE workers SET state='blocked', block_reason=?, updated_at=? WHERE id=?`).bind(`자격 만료 ${w.license_expiry}`, nowIso(), w.id).run();
+    const bosses = (await env.DB.prepare(`SELECT user_id FROM site_members WHERE site_id=? AND can_approve=1`).bind(w.site_id).all<any>()).results;
+    for (const b of bosses) await notify(env, w.org_id, [], { title: `[출입 막힘] ${w.name}`, body: `자격 만료(${w.license_expiry}) · 갱신 확인 뒤 다시 승인`, url: `/#site-${w.site_id}`, tag: 'wk-' + w.id }, 'remind', `wkx:${w.id}:${day}`, b.user_id);
+  }
+  return rows.length;
 }

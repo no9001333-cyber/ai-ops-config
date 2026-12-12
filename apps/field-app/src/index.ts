@@ -869,6 +869,77 @@ app.post('/api/grants/checked', async (c) => {
   return c.json({ ok: true });
 });
 
+// ───────── 작업자 명부: 신규자 안전교육 자리에서 등록 → 소장 승인 = 출입 허용. 얼굴 정보는 앱에 두지 않음 ─────────
+const workerOut = (w: any, today: string) => ({ id: w.id, name: w.name, company: w.company, crew: w.crew, trade: w.trade, certNo: w.cert_no, basicEduDate: w.basic_edu_date || '',
+  siteEdu: !!w.site_edu_at, licenseExpiry: w.license_expiry || '', consent: !!w.consent_at, faceConsent: !!w.face_consent, cardNo: w.card_no || '', state: w.state, blockReason: w.block_reason,
+  allowed: w.state === 'active' && (!w.license_expiry || w.license_expiry >= today), expiresSoon: !!w.license_expiry && w.license_expiry >= today && w.license_expiry <= addDays(today, 14) });
+function workerFields(b: any) {
+  const name = str(b.name, 30, '이름');
+  if (findSensitive(name).length || /\d/.test(name)) throw new HttpError(422, '이름만 적어 주세요.');
+  const company = str(b.company, 40, '협력사', false), crew = str(b.crew, 20, '반', false), trade = str(b.trade, 20, '직종', false);
+  for (const t of [company, crew, trade]) if (findSensitive(t).length) throw new HttpError(422, '넣을 수 없는 정보가 있습니다.');
+  const certNo = str(b.certNo, 30, '이수증 번호', false).replace(/\s/g, '');
+  if (certNo && (!/^[A-Za-z0-9-]{4,30}$/.test(certNo) || /^\d{6}-?[1-8]\d{6}$/.test(certNo))) throw bad('이수증 번호를 확인해 주세요. (주민번호는 넣지 않습니다)');
+  const day = (v: unknown, f: string) => { const x = String(v || ''); if (x && !isDay(x)) throw bad(`${f} 날짜를 확인해 주세요.`); return x || null; };
+  return { name, company, crew, trade, certNo, basicEduDate: day(b.basicEduDate, '기초교육'), licenseExpiry: day(b.licenseExpiry, '자격 만료') };
+}
+app.get('/api/site/:id/workers', async (c) => {
+  const { m, site } = await bossOf(c, c.req.param('id'));
+  const rows = (await c.env.DB.prepare(`SELECT * FROM workers WHERE org_id=? AND site_id=? AND state<>'left' ORDER BY state='active', crew, name`).bind(m.orgId, site.id).all<any>()).results;
+  const today = kstDay();
+  const list = rows.map((w: any) => workerOut(w, today));
+  return c.json({ workers: list, allowed: list.filter((w) => w.allowed).length, pending: list.filter((w) => w.state === 'pending').length, blocked: list.filter((w) => !w.allowed && w.state !== 'pending').length });
+});
+// 교육장 등록: 동의(필수)·얼굴 동의(선택, 거부면 QR 카드)·이수증 번호(필수)·신규자 교육 이수(필수)
+app.post('/api/site/:id/workers', async (c) => {
+  const { m, site } = await bossOf(c, c.req.param('id'));
+  const b = await body(c);
+  const f = workerFields(b);
+  if (b.consent !== true) throw bad('개인정보 동의서를 먼저 받아 주세요.');
+  if (!f.certNo) throw bad('기초안전보건교육 이수증 번호가 없으면 등록할 수 없습니다.');
+  if (b.siteEdu !== true) throw bad('현장 신규자 교육을 마친 뒤 등록합니다.');
+  const dup = await c.env.DB.prepare(`SELECT id FROM workers WHERE org_id=? AND site_id=? AND cert_no=? AND state<>'left'`).bind(m.orgId, site.id, f.certNo).first<any>();
+  if (dup) throw new HttpError(409, '이미 이 현장 명부에 있는 이수증 번호입니다.');
+  const id = newId('wk_'), t = nowIso();
+  await c.env.DB.prepare(`INSERT INTO workers (id,org_id,site_id,name,company,crew,trade,cert_no,basic_edu_date,site_edu_at,license_expiry,consent_at,face_consent,card_no,state,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)`)
+    .bind(id, m.orgId, site.id, f.name, f.company, f.crew, f.trade, f.certNo, f.basicEduDate, t, f.licenseExpiry, t, b.faceConsent === true ? 1 : 0, b.faceConsent === true ? null : 'QR-' + id.slice(-8).toUpperCase(), c.get('me').id, t, t).run();
+  await audit(c.env, m.orgId, c.get('me').id, 'worker.add', id, site.id);
+  return c.json({ ok: true, id, cardNo: b.faceConsent === true ? '' : 'QR-' + id.slice(-8).toUpperCase() });
+});
+async function workerOf(c: C) {
+  const w = await c.env.DB.prepare('SELECT * FROM workers WHERE id=?').bind(c.req.param('id')).first<any>();
+  if (!w) throw new HttpError(404, '명부에 없는 사람입니다.');
+  const r = await bossOf(c, w.site_id);
+  if (r.m.orgId !== w.org_id) throw new HttpError(404, '명부에 없는 사람입니다.');
+  return { ...r, w };
+}
+// 소장 승인 = 출입 허용. 승인은 그 현장 소장(또는 운영)만
+app.post('/api/workers/:id/approve', async (c) => {
+  const { m, w } = await workerOf(c);
+  if (!w.consent_at || !w.cert_no || !w.site_edu_at) throw bad('동의·이수증·신규자 교육 중 빠진 것이 있습니다.');
+  if (w.license_expiry && w.license_expiry < kstDay()) throw bad('자격이 만료된 사람입니다.');
+  await c.env.DB.prepare(`UPDATE workers SET state='active', block_reason='', approved_by=?, approved_at=?, updated_at=? WHERE id=?`).bind(c.get('me').id, nowIso(), nowIso(), w.id).run();
+  await audit(c.env, m.orgId, c.get('me').id, 'worker.approve', w.id, '');
+  return c.json({ ok: true });
+});
+app.patch('/api/workers/:id', async (c) => {
+  const { m, w } = await workerOf(c);
+  const b = await body(c);
+  const f = workerFields({ name: w.name, company: w.company, crew: w.crew, trade: w.trade, certNo: w.cert_no, basicEduDate: w.basic_edu_date, licenseExpiry: w.license_expiry, ...b });
+  await c.env.DB.prepare('UPDATE workers SET name=?, company=?, crew=?, trade=?, cert_no=?, basic_edu_date=?, license_expiry=?, updated_at=? WHERE id=?').bind(f.name, f.company, f.crew, f.trade, f.certNo, f.basicEduDate, f.licenseExpiry, nowIso(), w.id).run();
+  await audit(c.env, m.orgId, c.get('me').id, 'worker.edit', w.id, '');
+  return c.json({ ok: true });
+});
+app.post('/api/workers/:id/block', async (c) => {
+  const { m, w } = await workerOf(c);
+  const b = await body(c);
+  const leave = b.leave === true;
+  const reason = str(b.reason, 100, '사유', !leave);
+  await c.env.DB.prepare('UPDATE workers SET state=?, block_reason=?, updated_at=? WHERE id=?').bind(leave ? 'left' : 'blocked', reason, nowIso(), w.id).run();
+  await audit(c.env, m.orgId, c.get('me').id, leave ? 'worker.leave' : 'worker.block', w.id, reason);
+  return c.json({ ok: true });
+});
+
 // ───────── 1인 현장: 현장 사람이 한 명뿐이면 그 사람이 소장 겸 작업자. 일보를 올리면 그대로 현장 일보로 확정돼 같은 계통(운영→대표)으로 올라간다 ─────────
 async function siteHeadcount(env: Env, orgId: string, siteId: string) {
   const r = await env.DB.prepare(`SELECT COUNT(*) AS n FROM site_members sm JOIN members mm ON mm.org_id=? AND mm.user_id=sm.user_id AND mm.status='active' AND mm.role IN ('member','admin','owner') WHERE sm.site_id=?`).bind(orgId, siteId).first<any>();

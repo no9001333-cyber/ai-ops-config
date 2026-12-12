@@ -39,8 +39,10 @@ export async function viewSite(siteId) {
     <b>③ 오늘 인원 ${t.people}명</b>
     ${t.byCrew.length ? `<table class="mini">${t.byCrew.map((c) => `<tr><td>${esc(c.crew)}</td><td>${c.wrote ? `${c.people}명` : '<span class="warn">안 올림</span>'}</td></tr>`).join('')}</table>` : '<p class="meta">반장이 아직 없습니다. 반장을 배정하면 반별 인원이 저절로 모입니다.</p>'}
     ${crew.length ? `<details><summary class="meta">반 이름 붙이기</summary>${crew.map((c) => `<div class="row"><span>${esc(c.name)}</span><input data-crew="${esc(c.userId)}" value="${esc(c.crew)}" maxlength="20" placeholder="예: 통신1반" style="width:9em"></div>`).join('')}</details>` : ''}
-  </section>`;
+  </section>
+  <section class="card" id="wkBox"><b>④ 명부·출입</b> <span class="meta">불러오는 중…</span></section>`;
 
+  workersCard(siteId);
   $('#rok')?.addEventListener('click', async () => {
     const raw = $('#rraw').value.trim();
     if (!raw) return toast('현장 일보가 비어 있습니다.');
@@ -80,4 +82,38 @@ export async function viewReport(id) {
   const go = async (action) => { try { await api('POST', `/api/site-reports/${encodeURIComponent(id)}/review`, { action, note: $('#rn').value }); toast(action === 'approve' ? '확정했습니다. 대표 보고에 들어갑니다.' : '소장에게 반려했습니다.'); viewReport(id); } catch (e) { toast(e.message); } };
   $('#ap')?.addEventListener('click', () => go('approve'));
   $('#rt')?.addEventListener('click', () => go('return'));
+}
+
+// ④ 명부: 신규자 안전교육 자리에서 등록 → 소장 [승인] = 출입 허용. 얼굴 사진은 앱에 넣지 않음(게이트 쪽만)
+async function workersCard(siteId) {
+  const el = $('#wkBox');
+  let r; try { r = await api('GET', `/api/site/${encodeURIComponent(siteId)}/workers`); } catch (e) { el.innerHTML = `<b>④ 명부·출입</b> <span class="meta">${esc(e.message)}</span>`; return; }
+  const pend = r.workers.filter((w) => w.state === 'pending');
+  const bad = r.workers.filter((w) => !w.allowed && w.state !== 'pending');
+  const soon = r.workers.filter((w) => w.allowed && w.expiresSoon);
+  el.innerHTML = `<b>④ 명부·출입</b> <span class="meta">출입 가능 ${r.allowed} · 승인 대기 ${r.pending} · 막힘 ${r.blocked}</span>
+    ${pend.map((w) => `<div class="ord" data-w="${esc(w.id)}"><b>${esc(w.name)}</b> <span class="meta">${esc([w.company, w.crew, w.trade].filter(Boolean).join(' · '))}${w.faceConsent ? ' · 얼굴' : ' · QR ' + esc(w.cardNo)}</span><div class="btns"><button class="small go" data-wa>승인</button></div></div>`).join('')}
+    ${bad.map((w) => `<div class="ord"><span class="warn"><b>${esc(w.name)}</b> 막힘: ${esc(w.blockReason || (w.licenseExpiry ? '자격 만료 ' + w.licenseExpiry : ''))}</span></div>`).join('')}
+    ${soon.map((w) => `<div class="meta">${esc(w.name)} 자격 ${esc(w.licenseExpiry)} 만료 예정</div>`).join('')}
+    <details><summary class="meta">신규자 등록 (안전교육 자리에서)</summary><form id="wkf">
+      <label><input type="checkbox" id="wc"> 개인정보 동의서 받음</label>
+      <label><input type="checkbox" id="wfc"> 얼굴 정보 별도 동의 (안 하면 QR 카드)</label>
+      <input id="wn" maxlength="30" placeholder="이름">
+      <div class="two"><input id="wco" maxlength="40" placeholder="협력사"><input id="wcr" maxlength="20" placeholder="반 (예: 통신1반)"></div>
+      <div class="two"><input id="wtr" maxlength="20" placeholder="직종"><input id="wcert" maxlength="30" placeholder="기초교육 이수증 번호"></div>
+      <div class="two"><label class="meta">기초교육 이수일<input id="wbe" type="date"></label><label class="meta">자격 만료일(있으면)<input id="wle" type="date"></label></div>
+      <label><input type="checkbox" id="wse"> 현장 신규자 교육 마침</label>
+      <div class="btns"><button class="main">등록</button></div>
+      <p class="hint">주민번호·계좌·전화번호·이수증 사진은 받지 않습니다. 앱 QR은 법정 전자카드를 대신하지 않습니다.</p></form></details>`;
+  el.querySelectorAll('[data-wa]').forEach((b) => b.addEventListener('click', async () => {
+    try { await api('POST', `/api/workers/${b.closest('[data-w]').dataset.w}/approve`); toast('승인했습니다. 지금부터 출입할 수 있습니다.'); workersCard(siteId); } catch (e) { toast(e.message); }
+  }));
+  $('#wkf')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const r2 = await api('POST', `/api/site/${encodeURIComponent(siteId)}/workers`, { consent: $('#wc').checked, faceConsent: $('#wfc').checked, siteEdu: $('#wse').checked,
+        name: $('#wn').value, company: $('#wco').value, crew: $('#wcr').value, trade: $('#wtr').value, certNo: $('#wcert').value, basicEduDate: $('#wbe').value, licenseExpiry: $('#wle').value });
+      toast(r2.cardNo ? `등록했습니다. QR 카드 ${r2.cardNo}를 주세요. 소장 승인 뒤 출입됩니다.` : '등록했습니다. 얼굴 등록 뒤 소장 승인하면 출입됩니다.'); workersCard(siteId);
+    } catch (er) { toast(er.message); }
+  });
 }
