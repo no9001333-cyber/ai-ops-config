@@ -12,6 +12,7 @@ function row(b) {
   const inner = `<span class="dot ${bad}"></span><div class="bd"><div class="bh"><b>${esc(b.name)}</b>${chips}</div>
     <div class="meta">${b.people ? b.people + '명 · ' : ''}${who ? who + ' · ' : ''}${esc(b.line || (b.wrote ? '' : '오늘 올라온 일보 없음'))}</div></div>`;
   if (b.reportId) return `<a class="brow ${bad}" href="#sr-${esc(b.reportId)}">${inner}</a>`;
+  if (b.pre && isAdmin()) return `<a class="brow ${bad}" href="#site-${esc(b.id)}">${inner}</a>`; // 소장 미확정 → 운영이 현장 화면에서 대신 확정
   return b.dailyId ? `<a class="brow ${bad}" href="#d-${esc(b.dailyId)}">${inner}</a>` : `<div class="brow ${bad}">${inner}</div>`;
 }
 

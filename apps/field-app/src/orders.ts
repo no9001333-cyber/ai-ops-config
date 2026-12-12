@@ -69,7 +69,7 @@ export async function orderRemind(env: Env, stage: 1 | 2, now = Date.now()) {
     for (const u of await orderRecipients(env, o)) {
       const s = st.get(u)?.status || 'none';
       if (s === 'done' || s === 'cannot' || (stage === 1 && s !== 'none')) continue;
-      await notify(env, o.org_id, [], { title: `[${stage === 1 ? '확인 안 함' : '기한 ' + String(o.due).slice(5)}] ${SRC_LABEL[o.src] || '지시'}`, body: `${String(o.text).slice(0, 100)} · 눌러서 답하기`, url: '/#home', tag: 'ord-' + o.id }, 'remind', `ordr${stage}:${o.id}`, u);
+      await notify(env, o.org_id, [], { title: `[${stage === 1 ? '확인 안 함' : '기한 ' + String(o.due).slice(5)}] ${SRC_LABEL[o.src] || '지시'}`, body: `${String(o.text).slice(0, 100)} · 눌러서 답하기`, url: '/#home', tag: 'ord-' + o.id }, 'nag', `ordr${stage}:${o.id}`, u);
     }
   }
 }

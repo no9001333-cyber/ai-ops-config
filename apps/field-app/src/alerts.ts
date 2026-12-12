@@ -5,7 +5,9 @@ import { kstDay, kstTime, addDays, nowIso } from './util';
 import { sendPush, type PushMessage } from './push';
 import { orderRemind, orderTrouble, orderFlush } from './orders';
 
-export type AlertKind = 'safety' | 'decision' | 'deadline' | 'anomaly' | 'summary' | 'remind' | 'test';
+export type AlertKind = 'safety' | 'decision' | 'deadline' | 'anomaly' | 'summary' | 'remind' | 'nag' | 'test';
+// 독촉(nag)은 한 사람에게 하루 2번까지(기획회의 12-12). 안전·새 지시는 따로.
+const NAG_CAP = 2;
 const DAILY_CAP = 3;
 
 function quiet(now = new Date()): boolean {
@@ -27,8 +29,11 @@ export async function notify(env: Env, orgId: string, roles: Role[], msg: PushMe
   for (const u of users) {
     const k = `${key}:${u.user_id}`;
     if (await env.DB.prepare('SELECT 1 FROM alerts_sent WHERE key=?').bind(k).first()) continue;
-    if (!urgent && kind !== 'summary' && kind !== 'remind') {
-      const n = await env.DB.prepare(`SELECT COUNT(*) AS n FROM alerts_sent WHERE user_id=? AND day=? AND kind NOT IN ('safety','summary','test','decision','remind')`).bind(u.user_id, day).first<any>();
+    if (kind === 'nag') {
+      const n = await env.DB.prepare(`SELECT COUNT(*) AS n FROM alerts_sent WHERE user_id=? AND day=? AND kind='nag'`).bind(u.user_id, day).first<any>();
+      if (n.n >= NAG_CAP) continue;
+    } else if (!urgent && kind !== 'summary' && kind !== 'remind') {
+      const n = await env.DB.prepare(`SELECT COUNT(*) AS n FROM alerts_sent WHERE user_id=? AND day=? AND kind NOT IN ('safety','summary','test','decision','remind','nag')`).bind(u.user_id, day).first<any>();
       if (n.n >= DAILY_CAP) continue;
     }
     // 회사에 묶인 구독은 그 회사 알림만, 로그인 끊긴 회사(skip_orgs)는 빼고
@@ -107,7 +112,7 @@ export async function fieldRemind(env: Env, late = false) {
     WHERE s.state='active' AND NOT EXISTS (SELECT 1 FROM dailies d WHERE d.org_id=s.org_id AND d.author_id=sm.user_id AND d.day=? AND d.hidden=0)`).bind(day).all<any>()).results;
   for (const r of rows) await notify(env, r.org_id, [], late
     ? { title: '[마감 지남] 오늘 일보', body: `${SCHEDULE.fieldClose} 마감이 지났습니다. 어제 계획·오늘 진행만 눌러도 됩니다.`, url: '/#write', tag: 'remind-field', urgent: true }
-    : { title: '오늘 일보 아직 안 올라왔습니다', body: `${SCHEDULE.fieldClose}까지: 어제 계획대로? 오늘 진행? 오늘 어디서 무엇을?`, url: '/#write', tag: 'remind-field' }, 'remind', `rf:${r.org_id}:${day}:${late ? 2 : 1}`, r.user_id);
+    : { title: '오늘 일보 아직 안 올라왔습니다', body: `${SCHEDULE.fieldClose}까지: 어제 계획대로? 오늘 진행? 오늘 어디서 무엇을?`, url: '/#write', tag: 'remind-field' }, 'nag', `rf:${r.org_id}:${day}:${late ? 2 : 1}`, r.user_id);
 }
 
 /** 08:30·09:30 소장 독촉: 현장 일보 1장 확정 전인 현장의 소장(대행 포함)에게 반 수합 현황과 함께 */
@@ -118,7 +123,7 @@ export async function bossRemind(env: Env, late = false) {
   for (const s of rows) {
     const crew = (await env.DB.prepare(`SELECT COUNT(*) AS n, SUM(EXISTS (SELECT 1 FROM dailies d WHERE d.site_id=sm.site_id AND d.author_id=sm.user_id AND d.day=? AND d.hidden=0)) AS w FROM site_members sm JOIN members m ON m.org_id=? AND m.user_id=sm.user_id AND m.status='active' WHERE sm.site_id=? AND sm.can_approve=0`).bind(day, s.org_id, s.id).first<any>());
     const bosses = (await env.DB.prepare(`SELECT sm.user_id FROM site_members sm JOIN members m ON m.org_id=? AND m.user_id=sm.user_id AND m.status='active' WHERE sm.site_id=? AND sm.can_approve=1`).bind(s.org_id, s.id).all<any>()).results;
-    for (const b of bosses) await notify(env, s.org_id, [], { title: late ? `[마감 지남] ${s.name} 현장 일보` : `${s.name} 현장 일보 ${SCHEDULE.fieldClose}까지`, body: `반 ${crew?.w || 0}/${crew?.n || 0} 올라옴 · 초안 보고 [확정]`, url: `/#site-${s.id}`, tag: 'boss-' + s.id, urgent: late }, 'remind', `boss:${s.id}:${day}:${late ? 2 : 1}`, b.user_id);
+    for (const b of bosses) await notify(env, s.org_id, [], { title: late ? `[마감 지남] ${s.name} 현장 일보` : `${s.name} 현장 일보 ${SCHEDULE.fieldClose}까지`, body: `반 ${crew?.w || 0}/${crew?.n || 0} 올라옴 · 초안 보고 [확정]`, url: `/#site-${s.id}`, tag: 'boss-' + s.id }, 'nag', `boss:${s.id}:${day}:${late ? 2 : 1}`, b.user_id);
   }
 }
 
@@ -129,9 +134,12 @@ export async function opsRemind(env: Env) {
   for (const o of orgs) {
     const pending = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies WHERE org_id=? AND day<=? AND state='pending' AND hidden=0`).bind(o.id, day).first<any>()).n;
     const miss = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM sites s WHERE s.org_id=? AND s.state='active' AND NOT EXISTS (SELECT 1 FROM dailies d WHERE d.site_id=s.id AND d.day=? AND d.hidden=0)`).bind(o.id, day).first<any>()).n;
-    if (!pending && !miss) continue;
-    const parts = [pending ? `확인 안 한 일보 ${pending}건` : '', miss ? `안 들어온 현장 ${miss}곳` : ''].filter(Boolean).join(' · ');
-    await notify(env, o.id, await opsRoles(env, o.id), { title: `[운영 확정 ${SCHEDULE.opsClose}까지] ${o.name}`, body: `${parts} · 대표 보고 ${SCHEDULE.ceo}`, url: '/#inbox', tag: 'remind-ops-' + o.id }, 'remind', `ro:${o.id}:${day}`);
+    // 소장이 있는데 09:30까지 현장 일보를 확정 안 한 곳 → 운영이 소장 화면에서 대신 확정(표시 남음)
+    const noRep = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM sites s WHERE s.org_id=? AND s.state='active' AND EXISTS (SELECT 1 FROM site_members b WHERE b.site_id=s.id AND b.can_approve=1) AND NOT EXISTS (SELECT 1 FROM site_reports r WHERE r.site_id=s.id AND r.day=?)`).bind(o.id, day).first<any>()).n;
+    const conf = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM site_reports WHERE org_id=? AND day=? AND state='confirmed'`).bind(o.id, day).first<any>()).n;
+    if (!pending && !miss && !noRep && !conf) continue;
+    const parts = [conf ? `확정 기다리는 현장 일보 ${conf}건` : '', noRep ? `소장 미확정 ${noRep}곳(대신 확정 가능)` : '', pending ? `확인 안 한 일보 ${pending}건` : '', miss ? `안 들어온 현장 ${miss}곳` : ''].filter(Boolean).join(' · ');
+    await notify(env, o.id, await opsRoles(env, o.id), { title: `[운영 확정 ${SCHEDULE.opsClose}까지] ${o.name}`, body: `${parts} · 대표 보고 ${SCHEDULE.ceo}`, url: '/#home', tag: 'remind-ops-' + o.id }, 'remind', `ro:${o.id}:${day}`);
   }
 }
 
