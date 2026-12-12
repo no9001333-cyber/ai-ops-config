@@ -687,7 +687,7 @@ async function aiSafety(c: C, orgId: string, dailyId: string, siteName: string, 
   const tags = new Set(String(d?.tags || '').split(',').filter(Boolean)); tags.add('안전');
   await c.env.DB.prepare('UPDATE dailies SET tags=? WHERE id=?').bind([...tags].join(','), dailyId).run();
   await audit(c.env, orgId, null, 'daily.ai_safety', dailyId, r.reason);
-  await notify(c.env, orgId, ['owner', 'admin'], { title: `[안전] ${siteName}`, body: text.slice(0, 120), url: `/#d-${dailyId}`, tag: 'safety-' + dailyId, urgent: true }, 'safety', `safety-ai:${dailyId}:${text.length}`);
+  await notify(c.env, orgId, ['owner', 'ops'], { title: `[안전] ${siteName}`, body: text.slice(0, 120), url: `/#d-${dailyId}`, tag: 'safety-' + dailyId, urgent: true }, 'safety', `safety-ai:${dailyId}:${text.length}`);
 }
 
 app.post('/api/dailies', async (c) => {
@@ -708,7 +708,7 @@ app.post('/api/dailies', async (c) => {
   if (Number.isInteger(people) && people > 0 && people <= 500) await c.env.DB.prepare('UPDATE dailies SET people=? WHERE id=?').bind(people, r.id).run();
   await rememberClient(c, m.orgId, b.clientId, r.id);
   await soloReport(c, m.orgId, r.site.id, day, c.get('me').id);
-  if (autoTags(text).includes('안전') || (Array.isArray(b.tags) && b.tags.includes('안전'))) await later(c, notify(c.env, m.orgId, ['owner', 'admin'], { title: `[안전] ${r.site.name}`, body: text.slice(0, 120), url: `/#d-${r.id}`, tag: 'safety-' + r.id, urgent: true }, 'safety', `safety:${r.id}:${text.length}`));
+  if (autoTags(text).includes('안전') || (Array.isArray(b.tags) && b.tags.includes('안전'))) { await later(c, notify(c.env, m.orgId, ['owner', 'ops', `boss:${r.site.id}`], { title: `[안전] ${r.site.name}`, body: text.slice(0, 120), url: `/#d-${r.id}`, tag: 'safety-' + r.id, urgent: true }, 'safety', `safety:${r.id}:${text.length}`)); await safetyToReport(c, m.orgId, r.site.id, day, text); }
   else await later(c, aiSafety(c, m.orgId, r.id, r.site.name, text));
   return c.json({ ok: true, id: r.id, appended: r.appended, tags: r.tags });
 });
@@ -753,9 +753,14 @@ app.post('/api/dailies/:id/feedback', async (c) => {
 
 // ───────── 내려가는 지시: 대표·책임자·운영 → 현장. 기한이 있고 받은 사람은 [했음·진행 중·못 함] 한 번 ─────────
 app.post('/api/orders', async (c) => {
-  const m = mem(c, 'admin');
+  const m = mem(c, 'member');
   const me = c.get('me');
   const b = await body(c);
+  // 세정 19차: 위험을 처음 본 소장(대행·1인 포함)은 자기 현장에 긴급 작업중지를 바로 내릴 수 있다. 보통 지시는 관리자 이상.
+  if (ROLE_RANK[m.role] < ROLE_RANK.admin) {
+    const own = b.siteId && (await c.env.DB.prepare('SELECT can_approve FROM site_members WHERE site_id=? AND user_id=?').bind(String(b.siteId), me.id).first<any>());
+    if (b.urgent !== true || !own) throw new HttpError(403, '현장 책임자는 자기 현장 긴급 지시만 올릴 수 있습니다.');
+  }
   const text = str(b.text, 300, '지시').trim();
   if (!text) throw bad('지시를 적어 주세요.');
   const saidBy = str(b.saidBy, 40, '지시한 사람', false); // 말로 한 지시를 운영이 대신 올릴 때
@@ -809,7 +814,8 @@ app.post('/api/orders/:id/ack', async (c) => {
   await c.env.DB.prepare('INSERT INTO order_events (order_id,user_id,status,reason,at) VALUES (?,?,?,?,?)').bind(o.id, me.id, status, reason, nowIso()).run();
   if (status === 'cannot') {
     const msg = { title: `[못 함] ${me.name}${o.site ? ' · ' + o.site : ''}`, body: `${String(o.text).slice(0, 60)} → ${reason.slice(0, 80)}`, url: '/#orders', tag: 'ordc-' + o.id, urgent: true };
-    await later(c, notify(c.env, o.org_id, ['admin'], msg, 'remind', `ordc:${o.id}:${me.id}`));
+    // 못 함은 운영·그 현장 소장에게, 긴급(작업중지) 지시면 대표에게도
+    await later(c, notify(c.env, o.org_id, ['ops', ...(o.site_id ? [`boss:${o.site_id}` as const] : []), ...(String(o.text).startsWith('[긴급]') ? ['owner' as const] : [])], msg, 'remind', `ordc:${o.id}:${me.id}`));
     await later(c, notify(c.env, o.org_id, [], msg, 'remind', `ordc:${o.id}:${me.id}`, o.from_id));
   }
   return c.json({ ok: true, status });
@@ -839,11 +845,13 @@ app.post('/api/orders/:id/forward', async (c) => {
   const m = mem(c, 'member');
   const me = c.get('me');
   const o = await c.env.DB.prepare('SELECT * FROM orders WHERE id=? AND org_id=?').bind(c.req.param('id'), m.orgId).first<any>();
-  if (!o || !(await orderRecipients(c.env, o)).includes(me.id)) throw new HttpError(404, '지시를 찾을 수 없습니다.');
+  if (!o || (!(await orderRecipients(c.env, o)).includes(me.id) && !(await isOps(c, m)))) throw new HttpError(404, '지시를 찾을 수 없습니다.');
   const b = await body(c);
   const siteId = String(b.siteId || o.site_id || '');
   const boss = await c.env.DB.prepare('SELECT 1 FROM site_members WHERE site_id=? AND user_id=? AND can_approve=1').bind(siteId, me.id).first();
-  if (!boss) throw new HttpError(403, '이 현장 책임자만 반장에게 전달할 수 있습니다.');
+  // 소장 부재 때는 운영이 대신 반장에게 내린다(대표 Stop 결정·회장 전화 지시가 현장에서 멈추지 않게)
+  if (!boss && !(await isOps(c, m))) throw new HttpError(403, '이 현장 책임자만 반장에게 전달할 수 있습니다.');
+  if (!(await c.env.DB.prepare(`SELECT 1 FROM sites WHERE id=? AND org_id=? AND state='active'`).bind(siteId, m.orgId).first())) throw bad('현장을 골라 주세요.');
   const dup = await c.env.DB.prepare('SELECT id FROM orders WHERE parent_id=? AND site_id=?').bind(o.id, siteId).first<any>();
   if (dup) return c.json({ ok: true, id: dup.id, duplicate: true });
   const r = await createOrder(c.env, { orgId: m.orgId, fromId: me.id, fromName: me.name, text: o.text, due: o.due < kstDay() ? kstDay() : o.due, saidBy: o.said_by || '', siteId, toRole: 'crew' as any, src: o.src, refId: o.ref_id, title: `[지시] 소장 ${me.name}` });
@@ -855,13 +863,26 @@ app.post('/api/orders/:id/forward', async (c) => {
 // ───────── 운영 허가 대장: 본사 운영(관리자·소유자)과 현장 소장(승인권)을 한 장에. 누가·언제·누가 줬는지, 매주 확인 ─────────
 app.get('/api/grants', async (c) => {
   const m = mem(c, 'admin');
-  const ops = (await c.env.DB.prepare(`SELECT u.id, u.name, mm.role,
-      (SELECT a.at FROM audit a WHERE a.org_id=mm.org_id AND a.target=u.id AND a.action IN ('member.role','member.join','auth.link') ORDER BY a.id DESC LIMIT 1) AS at,
-      (SELECT g.name FROM audit a JOIN users g ON g.id=a.user_id WHERE a.org_id=mm.org_id AND a.target=u.id AND a.action='member.role' ORDER BY a.id DESC LIMIT 1) AS byName
+  const ops = (await c.env.DB.prepare(`SELECT u.id, u.name, mm.role, mm.ops,
+      (SELECT a.at FROM audit a WHERE a.org_id=mm.org_id AND a.target=u.id AND a.action IN ('member.ops','member.role','member.join','auth.link') ORDER BY a.id DESC LIMIT 1) AS at,
+      (SELECT g.name FROM audit a JOIN users g ON g.id=a.user_id WHERE a.org_id=mm.org_id AND a.target=u.id AND a.action IN ('member.ops','member.role') ORDER BY a.id DESC LIMIT 1) AS byName
     FROM members mm JOIN users u ON u.id=mm.user_id WHERE mm.org_id=? AND mm.status='active' AND mm.role IN ('owner','admin') ORDER BY mm.role DESC, u.name`).bind(m.orgId).all<any>()).results;
   const bosses = (await c.env.DB.prepare(`SELECT u.id, u.name, s.name AS site FROM site_members sm JOIN sites s ON s.id=sm.site_id AND s.org_id=? AND s.state='active' JOIN users u ON u.id=sm.user_id JOIN members mm ON mm.org_id=s.org_id AND mm.user_id=u.id AND mm.status='active' AND mm.role IN ('member','viewer') WHERE sm.can_approve=1 ORDER BY s.name, u.name`).bind(m.orgId).all<any>()).results;
   const checked = await c.env.DB.prepare(`SELECT a.at, u.name FROM audit a LEFT JOIN users u ON u.id=a.user_id WHERE a.org_id=? AND a.action='grants.checked' ORDER BY a.id DESC LIMIT 1`).bind(m.orgId).first<any>();
-  return c.json({ ops, bosses, checked: checked ? { at: checked.at, by: checked.name || '' } : null });
+  // 그 밖의 사람(직원·열람자) 수와 최근 회수 기록도 한 장에(세정 19차: 대장에 빠진 사람이 없게)
+  const others = (await c.env.DB.prepare(`SELECT role, COUNT(*) AS n FROM members WHERE org_id=? AND status='active' AND role IN ('member','viewer') GROUP BY role`).bind(m.orgId).all<any>()).results;
+  const revoked = (await c.env.DB.prepare(`SELECT a.at, u.name AS who, g.name AS by, a.detail FROM audit a LEFT JOIN users u ON u.id=a.target LEFT JOIN users g ON g.id=a.user_id WHERE a.org_id=? AND a.action IN ('member.ops','member.remove','member.role') ORDER BY a.id DESC LIMIT 10`).bind(m.orgId).all<any>()).results;
+  return c.json({ ops: ops.map((x: any) => ({ ...x, ops: x.role === 'owner' || !!x.ops })), bosses, others, revoked, checked: checked ? { at: checked.at, by: checked.name || '' } : null });
+});
+// 운영 허가: 소유자만 관리자 한 사람씩 켜고 끈다(누가·언제 준 것은 audit)
+app.post('/api/members/:userId/ops', async (c) => {
+  const m = mem(c, 'owner');
+  const uid = c.req.param('userId');
+  const b = await body(c);
+  const r = await c.env.DB.prepare(`UPDATE members SET ops=? WHERE org_id=? AND user_id=? AND status='active' AND role='admin'`).bind(b.on === true ? 1 : 0, m.orgId, uid).run();
+  if (!r.meta.changes) throw bad('관리자에게만 운영 허가를 줄 수 있습니다.');
+  await audit(c.env, m.orgId, c.get('me').id, 'member.ops', uid, b.on === true ? '운영 허가' : '운영 회수');
+  return c.json({ ok: true });
 });
 app.post('/api/grants/checked', async (c) => {
   const m = mem(c, 'admin');
@@ -916,6 +937,9 @@ async function workerOf(c: C) {
 // 소장 승인 = 출입 허용. 승인은 그 현장 소장(또는 운영)만
 app.post('/api/workers/:id/approve', async (c) => {
   const { m, w } = await workerOf(c);
+  const b = await body(c).catch(() => ({} as any));
+  // 자격 갱신 확인: 새 만료일을 함께 보내면 고치고 다시 승인(07:00 자동 차단된 사람)
+  if (b?.licenseExpiry) { if (!isDay(String(b.licenseExpiry))) throw bad('자격 만료 날짜를 확인해 주세요.'); w.license_expiry = String(b.licenseExpiry); await c.env.DB.prepare('UPDATE workers SET license_expiry=? WHERE id=?').bind(w.license_expiry, w.id).run(); }
   if (!w.consent_at || !w.cert_no || !w.site_edu_at) throw bad('동의·이수증·신규자 교육 중 빠진 것이 있습니다.');
   if (w.license_expiry && w.license_expiry < kstDay()) throw bad('자격이 만료된 사람입니다.');
   await c.env.DB.prepare(`UPDATE workers SET state='active', block_reason='', approved_by=?, approved_at=?, updated_at=? WHERE id=?`).bind(c.get('me').id, nowIso(), nowIso(), w.id).run();
@@ -962,13 +986,21 @@ async function soloReport(c: C, orgId: string, siteId: string, day: string, user
 }
 
 // ───────── 출퇴근: 앱 체크(1인 현장·명단 체크). 출입 단말기·QR도 같은 칸으로 들어온다 ─────────
+/** 지금 근무 줄: 오늘 줄, 없으면 어제 출근하고 아직 퇴근 안 한 줄(18시간 안) — 자정 넘는 야간조(세정 19차) */
+async function shiftRow(c: C, siteId: string, userId: string) {
+  const today = await c.env.DB.prepare('SELECT id, day, in_at, out_at, src FROM attendance WHERE site_id=? AND user_id=? AND day=?').bind(siteId, userId, kstDay()).first<any>();
+  if (today?.in_at) return today;
+  const y = await c.env.DB.prepare('SELECT id, day, in_at, out_at, src FROM attendance WHERE site_id=? AND user_id=? AND day=? AND in_at IS NOT NULL AND out_at IS NULL').bind(siteId, userId, addDays(kstDay(), -1)).first<any>();
+  if (y && Date.now() - Date.parse(y.in_at) < 18 * 3600e3) return y;
+  return today;
+}
 app.get('/api/attend', async (c) => {
   const m = mem(c, 'member');
   const siteId = String(c.req.query('siteId') || '');
   const sm = await c.env.DB.prepare('SELECT 1 FROM site_members WHERE site_id=? AND user_id=?').bind(siteId, c.get('me').id).first();
   if (!sm) throw new HttpError(404, '내 현장이 아닙니다.');
-  const a = await c.env.DB.prepare('SELECT in_at, out_at, src FROM attendance WHERE site_id=? AND user_id=? AND day=?').bind(siteId, c.get('me').id, kstDay()).first<any>();
-  return c.json({ day: kstDay(), in: a?.in_at || null, out: a?.out_at || null, src: a?.src || null, solo: (await siteHeadcount(c.env, m.orgId, siteId)) === 1 });
+  const a = await shiftRow(c, siteId, c.get('me').id);
+  return c.json({ day: a?.day || kstDay(), in: a?.in_at || null, out: a?.out_at || null, src: a?.src || null, solo: (await siteHeadcount(c.env, m.orgId, siteId)) === 1 });
 });
 app.post('/api/attend', async (c) => {
   const m = mem(c, 'member');
@@ -979,26 +1011,49 @@ app.post('/api/attend', async (c) => {
   if (site.state === 'closed') throw new HttpError(403, '종료된 현장입니다.');
   const action = b.action === 'out' ? 'out' : 'in';
   const day = kstDay(), t = nowIso();
-  const cur = await c.env.DB.prepare('SELECT id, in_at, out_at FROM attendance WHERE site_id=? AND user_id=? AND day=?').bind(siteId, c.get('me').id, day).first<any>();
+  const cur = await shiftRow(c, siteId, c.get('me').id);
   if (action === 'in') {
-    if (cur?.in_at) return c.json({ ok: true, in: cur.in_at, duplicate: true }); // 출근은 처음 찍은 시각을 지킴
+    if (cur?.in_at && !(cur.day !== day && cur.out_at)) return c.json({ ok: true, in: cur.in_at, duplicate: true }); // 출근은 처음 찍은 시각을 지킴(어젯밤 출근한 야간조는 그 줄)
     if (cur) await c.env.DB.prepare('UPDATE attendance SET in_at=? WHERE id=?').bind(t, cur.id).run();
     else await c.env.DB.prepare(`INSERT INTO attendance (id,org_id,site_id,user_id,day,in_at,src) VALUES (?,?,?,?,?,?,'app')`).bind(newId('at_'), m.orgId, siteId, c.get('me').id, day, t).run();
     return c.json({ ok: true, in: t });
   }
   if (!cur?.in_at) throw bad('출근 체크를 먼저 해 주세요.');
-  await c.env.DB.prepare('UPDATE attendance SET out_at=? WHERE id=?').bind(t, cur.id).run();
+  await c.env.DB.prepare('UPDATE attendance SET out_at=? WHERE id=?').bind(t, cur.id).run(); // 야간조면 어제 줄에 퇴근
   return c.json({ ok: true, out: t });
 });
 
 // ───────── 현장 운영 화면(소장): 반 일보 모으기 → 현장 일보 1장, 지시 나눠 주기, 오늘 인원 ─────────
+/** 운영 = 소유자 또는 소유자가 허가한 관리자(members.ops=1). 관리자라고 다 운영이 아님(세정 19차) */
+async function isOps(c: C, m: any): Promise<boolean> {
+  if (m.role === 'owner') return true;
+  if (m.role !== 'admin') return false;
+  const r = await c.env.DB.prepare('SELECT ops FROM members WHERE org_id=? AND user_id=?').bind(m.orgId, c.get('me').id).first<any>();
+  return !!r?.ops;
+}
+async function opsOnly(c: C) {
+  const m = mem(c, 'admin');
+  if (!(await isOps(c, m))) throw new HttpError(403, '운영 허가를 받은 사람만 볼 수 있습니다. 소유자에게 운영 허가를 요청해 주세요.');
+  return m;
+}
+/** 현장 일보가 이미 확정·검토된 뒤 들어온 사고는 1장 끝에 덧붙이고 안전 표시(덧붙이기만, 지우지 않음) */
+async function safetyToReport(c: C, orgId: string, siteId: string, day: string, text: string) {
+  const r = await c.env.DB.prepare('SELECT id, raw, tags FROM site_reports WHERE site_id=? AND day=?').bind(siteId, day).first<any>();
+  if (!r) return;
+  const add = flagLines(text).filter((l) => autoTags(l).includes('안전') && !String(r.raw).includes(l));
+  if (!add.length) return;
+  const tags = new Set(String(r.tags).split(',').filter(Boolean)); tags.add('안전');
+  await c.env.DB.prepare('UPDATE site_reports SET raw=raw || ?, tags=?, updated_at=? WHERE id=?').bind('\n' + add.map((l) => `[뒤에 들어온 사고] ${l}`).join('\n'), [...tags].join(','), nowIso(), r.id).run();
+}
 async function bossOf(c: C, siteId: string) {
   const m = mem(c, 'member');
   const site = await c.env.DB.prepare('SELECT * FROM sites WHERE id=? AND org_id=?').bind(siteId, m.orgId).first<any>();
   if (!site) throw new HttpError(404, '현장을 찾을 수 없습니다.');
-  const admin = ROLE_RANK[m.role] >= ROLE_RANK.admin;
+  const admin = await isOps(c, m);
   const sm = await c.env.DB.prepare('SELECT can_approve FROM site_members WHERE site_id=? AND user_id=?').bind(siteId, c.get('me').id).first<any>();
-  if (!admin && !sm?.can_approve) throw new HttpError(403, '현장 책임자만 들어갈 수 있습니다.');
+  // 1인 현장(배정된 사람이 나 하나)은 본인이 소장 겸 작업자 → 명부도 직접
+  const solo = !!sm && !sm.can_approve && (await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM site_members sm JOIN members mm ON mm.org_id=? AND mm.user_id=sm.user_id AND mm.status='active' WHERE sm.site_id=?`).bind(m.orgId, siteId).first<any>()).n === 1;
+  if (!admin && !sm?.can_approve && !solo) throw new HttpError(403, '현장 책임자만 들어갈 수 있습니다.');
   return { m, site, admin };
 }
 const flagLines = (raw: string) => String(raw || '').split('\n').map((l) => l.replace(/^\[\d{2}:\d{2}\]\s*/, '')).filter(Boolean);
@@ -1084,11 +1139,14 @@ app.post('/api/site/:id/report', async (c) => {
     await c.env.DB.prepare(`UPDATE site_reports SET raw=?, people=?, tags=?, state='confirmed', boss_id=?, updated_at=? WHERE id=?`).bind(rawOut, people, [...tags].join(','), me.id, t, cur.id).run();
   } else await c.env.DB.prepare(`INSERT INTO site_reports (id,org_id,site_id,day,raw,people,tags,state,boss_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'confirmed',?,?,?)`).bind(newId('sr_'), m.orgId, site.id, day, rawOut, people, [...tags].join(','), me.id, t, t).run();
   await audit(c.env, m.orgId, me.id, 'site.report', site.id, day);
+  // 소장(또는 운영 대신 확정)이 1장에만 적은 사고도 바로 위로(반 일보에 없던 사고)
+  const own = flagLines(raw).filter((l) => autoTags(l).includes('안전') && !safeDs.some((d: any) => String(d.raw).includes(l)));
+  if (own.length) await later(c, notify(c.env, m.orgId, ['owner', 'ops'], { title: `[안전] ${site.name} 현장 일보`, body: own.join(' / ').slice(0, 120), url: `/#site-${site.id}`, tag: 'srsafe-' + site.id, urgent: true }, 'safety', `srsafe:${site.id}:${day}:${own.join('').length}`));
   return c.json({ ok: true, kept: keep.length });
 });
 
 app.get('/api/site-reports', async (c) => {
-  const m = mem(c, 'admin');
+  const m = await opsOnly(c);
   const st = c.req.query('state') || 'confirmed';
   const rows = (await c.env.DB.prepare(`SELECT r.id, r.day, r.people, r.tags, r.state, s.name AS site, u.name AS boss, r.updated_at FROM site_reports r JOIN sites s ON s.id=r.site_id LEFT JOIN users u ON u.id=r.boss_id WHERE r.org_id=? AND r.state=? ORDER BY r.day DESC, r.updated_at DESC LIMIT 100`).bind(m.orgId, st).all<any>()).results;
   return c.json(rows.map((r: any) => ({ ...r, tags: String(r.tags).split(',').filter(Boolean) })));
@@ -1098,7 +1156,7 @@ app.get('/api/site-reports/:id', async (c) => {
   const m = mem(c);
   const r = await c.env.DB.prepare(`SELECT r.*, s.name AS site, u.name AS boss, v.name AS reviewer FROM site_reports r JOIN sites s ON s.id=r.site_id LEFT JOIN users u ON u.id=r.boss_id LEFT JOIN users v ON v.id=r.reviewer_id WHERE r.id=? AND r.org_id=?`).bind(c.req.param('id'), m.orgId).first<any>();
   if (!r) throw new HttpError(404, '현장 일보를 찾을 수 없습니다.');
-  const admin = ROLE_RANK[m.role] >= ROLE_RANK.admin;
+  const admin = await isOps(c, m);
   const boss = await c.env.DB.prepare('SELECT 1 FROM site_members WHERE site_id=? AND user_id=? AND can_approve=1').bind(r.site_id, c.get('me').id).first();
   if (!admin && !boss) throw new HttpError(403, '볼 권한이 없습니다.');
   return c.json({ id: r.id, siteId: r.site_id, site: r.site, day: r.day, raw: r.raw, people: r.people, tags: String(r.tags).split(',').filter(Boolean), state: r.state, boss: r.boss || '', reviewer: r.reviewer || '', reviewNote: r.review_note, canReview: admin });
@@ -1106,7 +1164,7 @@ app.get('/api/site-reports/:id', async (c) => {
 
 // 운영: 현장 일보 확정(그날 반 일보도 함께 확정) 또는 반려(소장에게 지시로)
 app.post('/api/site-reports/:id/review', async (c) => {
-  const m = mem(c, 'admin');
+  const m = await opsOnly(c);
   const me = c.get('me');
   const r = await c.env.DB.prepare('SELECT r.*, s.name AS site FROM site_reports r JOIN sites s ON s.id=r.site_id WHERE r.id=? AND r.org_id=?').bind(c.req.param('id'), m.orgId).first<any>();
   if (!r) throw new HttpError(404, '현장 일보를 찾을 수 없습니다.');
@@ -1134,7 +1192,10 @@ app.patch('/api/dailies/:id', async (c) => {
   if (site.state === 'closed') throw new HttpError(403, '종료된 현장입니다. 고치려면 관리자가 현장을 다시 열어야 합니다.');
   const kind = await c.env.DB.prepare('SELECT items FROM kinds WHERE id=?').bind(site.kind_id).first<any>();
   const f = dailyFields(await body(c), parseJson<string[]>(kind?.items, []));
+  // 세정 19차: 반장이 사고 줄을 '특이사항 없음'으로 고쳐도 사고 줄은 원문 그대로 남는다(안전 표시도 유지)
+  for (const l of flagLines(d.raw)) if (autoTags(l).includes('안전') && !f.raw.includes(l)) f.raw += `\n[고치기 전 원문] ${l}`;
   const tags = tagList(String(d.tags || '').split(',').filter(Boolean), f.raw);
+  if (String(d.tags || '').includes('안전') && !tags.includes('안전')) tags.push('안전');
   // 고치기 전 원문은 지우지 않고 남긴다(사고 기록 덮어쓰기 방지·감사용).
   await c.env.DB.batch([
     c.env.DB.prepare('INSERT INTO daily_revisions (id,daily_id,raw,state,reviewed_at,saved_by,saved_at) VALUES (?,?,?,?,?,?,?)').bind(newId('r_'), d.id, d.raw, d.state, d.reviewed_at ?? null, me.id, nowIso()),
@@ -1363,8 +1424,8 @@ app.patch('/api/members/:userId', async (c) => {
   if (m.role !== 'owner' && (target.role === 'owner' || target.role === 'admin' || role === 'owner' || role === 'admin')) throw new HttpError(403, '관리자·소유자 등급은 소유자만 바꿀 수 있습니다.');
   if (target.role === 'owner' && role !== 'owner') await ensureAnotherOwner(c, m.orgId, uid);
   if (b.title !== undefined && findSensitive(String(b.title)).length) throw new HttpError(422, '직함에 넣을 수 없는 정보가 있습니다.');
-  await c.env.DB.prepare('UPDATE members SET role=?, title=? WHERE org_id=? AND user_id=?')
-    .bind(role, b.title !== undefined ? str(b.title, 30, '직함', false) : (target.title ?? ''), m.orgId, uid).run();
+  await c.env.DB.prepare("UPDATE members SET role=?, title=?, ops=CASE WHEN ?='admin' THEN ops ELSE 0 END WHERE org_id=? AND user_id=?")
+    .bind(role, b.title !== undefined ? str(b.title, 30, '직함', false) : (target.title ?? ''), role, m.orgId, uid).run();
   await audit(c.env, m.orgId, me.id, 'member.role', uid, `${target.role}→${role}`);
   return c.json({ ok: true });
 });
@@ -1568,7 +1629,7 @@ app.post('/api/visits', async (c) => {
     .bind(id, m.orgId, r.id, place, arrivedAt, kstTime(), text, result, revisitDay, parts, signer, sign ? '' : noSign, c.get('me').id, nowIso()).run();
   if (signBytes) await addPhoto(c, m.orgId, r.id, 'image/png', signBytes, 'sign', `${place} 확인`, id);
   await rememberClient(c, m.orgId, b.clientId, id);
-  if (safeVisit) await later(c, notify(c.env, m.orgId, ['owner', 'admin'], { title: `[안전] ${r.site.name}`, body: line.slice(0, 120), url: `/#d-${r.id}`, tag: 'safety-' + r.id, urgent: true }, 'safety', `safety:${id}`));
+  if (safeVisit) await later(c, notify(c.env, m.orgId, ['owner', 'ops', `boss:${r.site.id}`], { title: `[안전] ${r.site.name}`, body: line.slice(0, 120), url: `/#d-${r.id}`, tag: 'safety-' + r.id, urgent: true }, 'safety', `safety:${id}`));
   else await later(c, aiSafety(c, m.orgId, r.id, r.site.name, line));
   return c.json({ ok: true, id, dailyId: r.id, tags: r.tags });
 });
@@ -1650,7 +1711,8 @@ app.post('/api/dailies/:id/hide', async (c) => {
   const reason = str(b.reason, 100, '이유');
   if (findSensitive(reason).length) throw new HttpError(422, '이유에 넣을 수 없는 정보가 있습니다.');
   const cur = await c.env.DB.prepare('SELECT tags FROM dailies WHERE id=? AND org_id=?').bind(c.req.param('id'), m.orgId).first<any>();
-  if (hidden && String(cur?.tags || '').includes('안전') && m.role !== 'owner') throw new HttpError(403, '안전 표시가 있는 일보는 소유자만 숨길 수 있습니다.');
+  // 세정 19차: 사고 기록은 대표도 숨기지 못한다(잘못 쓴 사고는 '오보' 사유를 덧붙임)
+  if (hidden && String(cur?.tags || '').includes('안전')) throw new HttpError(403, '안전 표시가 있는 일보는 숨길 수 없습니다. 잘못 쓴 것이면 덧붙여 바로잡아 주세요.');
   const r = await c.env.DB.prepare('UPDATE dailies SET hidden=?, updated_at=? WHERE id=? AND org_id=?').bind(hidden, nowIso(), c.req.param('id'), m.orgId).run();
   if (!r.meta.changes) throw new HttpError(404, '일보를 찾을 수 없습니다.');
   await audit(c.env, m.orgId, c.get('me').id, hidden ? 'daily.hide' : 'daily.unhide', c.req.param('id'), reason);
@@ -1663,7 +1725,8 @@ app.get('/api/overview', async (c) => {
   const today = kstDay();
   // 대표 보고(level=final): 운영이 확정(승인)한 것만
   const fin = c.req.query('level') === 'final';
-  const FIN = fin ? " AND d.state='approved'" : '';
+  // 단, 사고는 운영 확정을 기다리지 않고 대표 판에 바로(세정 19차)
+  const FIN = fin ? " AND (d.state='approved' OR d.tags LIKE '%안전%')" : '';
   const orgs = (await c.env.DB.prepare(`SELECT o.id, o.name, m.role FROM members m JOIN orgs o ON o.id=m.org_id WHERE m.user_id=? AND m.status='active' AND m.role IN ('owner','admin') ORDER BY o.name`).bind(me.id).all<any>()).results
     .filter((o: any) => inScope(c, o.id));
   const out = [];
@@ -1706,7 +1769,7 @@ app.get('/api/overview', async (c) => {
     const pending = (await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies WHERE org_id=? AND state='pending' AND hidden=0`).bind(o.id).first<any>()).n;
     // 현장 한 줄 판: 현장마다 오늘 일보 여부·안전·요청·확인 대기(문제 있는 현장 먼저, 60곳까지)
     // 지휘 계통: 소장이 확정한 현장 일보가 있으면 현장당 그 1건으로(확정 단계는 운영 확정분만)
-    const reps = (await c.env.DB.prepare(`SELECT id, site_id, raw, people, tags, state FROM site_reports WHERE org_id=? AND day=?${fin ? " AND state='approved'" : ''}`).bind(o.id, today).all<any>()).results;
+    const reps = (await c.env.DB.prepare(`SELECT id, site_id, raw, people, tags, state FROM site_reports WHERE org_id=? AND day=?${fin ? " AND (state='approved' OR tags LIKE '%안전%')" : ''}`).bind(o.id, today).all<any>()).results;
     const board = sites.map((s: any) => { const g = got.filter((x: any) => x.site_id === s.id); const t = g.map((x: any) => String(x.tags));
       const rp = reps.find((x: any) => x.site_id === s.id);
       const lt = late.filter((x: any) => x.site_id === s.id);

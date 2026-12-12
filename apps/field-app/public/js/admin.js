@@ -187,10 +187,13 @@ async function grantsCard(ad) {
   let g; try { g = await api('GET', '/api/grants'); } catch { return; }
   const old = !g.checked || Date.now() - new Date(g.checked.at).getTime() > 7 * 864e5;
   const d = (x) => x ? new Date(new Date(x).getTime() + 9 * 36e5).toISOString().slice(5, 10).replace('-', '/') : '';
-  ad.insertAdjacentHTML('afterbegin', `<details class="card${old ? ' orders' : ''}"><summary><b>운영 허가 대장</b> <span class="meta">본사 운영 ${g.ops.length}명 · 소장 ${g.bosses.length}명${g.checked ? ` · 확인 ${d(g.checked.at)} ${esc(g.checked.by)}` : ' · 확인 기록 없음'}</span></summary>
-    <p class="meta">본사 운영(관리자·소유자)은 한 사람씩 허가합니다. 소장은 자기 현장 운영 화면만 들어갑니다. 매주 한 번 보고 [확인했음]을 눌러 주세요.</p>
-    <table class="mini">${g.ops.map((x) => `<tr><td>${esc(x.name)}</td><td>${ROLE[x.role]}</td><td class="meta">${d(x.at)}${x.byName ? ' · ' + esc(x.byName) : ''}</td></tr>`).join('')}</table>
+  ad.insertAdjacentHTML('afterbegin', `<details class="card${old ? ' orders' : ''}"><summary><b>운영 허가 대장</b> <span class="meta">운영 ${g.ops.filter((x) => x.ops).length}명 · 관리자 ${g.ops.length}명 · 소장 ${g.bosses.length}명${g.checked ? ` · 확인 ${d(g.checked.at)} ${esc(g.checked.by)}` : ' · 확인 기록 없음'}</span></summary>
+    <p class="meta">관리자라고 운영이 아닙니다. 소유자가 한 사람씩 [운영 허가]를 줘야 현장 일보 확정·명부·사고 원문을 봅니다. 소장은 자기 현장만. 매주 한 번 보고 [확인했음]을 눌러 주세요.</p>
+    <table class="mini">${g.ops.map((x) => `<tr><td>${esc(x.name)}</td><td>${ROLE[x.role]}${x.ops ? ' · <b>운영</b>' : ''}</td><td class="meta">${d(x.at)}${x.byName ? ' · ' + esc(x.byName) : ''}</td><td>${isOwner() && x.role === 'admin' ? `<button class="small" data-ops="${esc(x.id)}" data-on="${x.ops ? '' : '1'}">${x.ops ? '회수' : '운영 허가'}</button>` : ''}</td></tr>`).join('')}</table>
+    <p class="meta" style="margin-top:6px">그 밖: ${(g.others || []).map((o) => `${ROLE[o.role]} ${o.n}명`).join(' · ') || '없음'}</p>
+    ${(g.revoked || []).length ? `<details><summary class="meta">최근 허가·회수 기록</summary><table class="mini">${g.revoked.map((x) => `<tr><td>${d(x.at)}</td><td>${esc(x.who || '')}</td><td class="meta">${esc(x.detail || '')} · ${esc(x.by || '')}</td></tr>`).join('')}</table></details>` : ''}
     ${g.bosses.length ? `<p class="meta" style="margin-top:6px">현장 소장</p><table class="mini">${g.bosses.map((x) => `<tr><td>${esc(x.name)}</td><td colspan="2">${esc(x.site)}</td></tr>`).join('')}</table>` : ''}
     <div class="btns"><button class="small" id="gchk">확인했음</button></div></details>`);
+  ad.querySelectorAll('[data-ops]').forEach((b) => b.addEventListener('click', async () => { try { await api('POST', `/api/members/${encodeURIComponent(b.dataset.ops)}/ops`, { on: !!b.dataset.on }); toast(b.dataset.on ? '운영 허가를 줬습니다.' : '운영 허가를 회수했습니다.'); adminMembers(ad); } catch (e) { toast(e.message); } }));
   $('#gchk')?.addEventListener('click', async () => { try { await api('POST', '/api/grants/checked'); toast('확인을 기록했습니다.'); adminMembers(ad); } catch (e) { toast(e.message); } });
 }

@@ -139,8 +139,8 @@ describe('관리자 처리함', () => {
     expect(r.skipped).toEqual([mine]);
     expect((await w.call('POST', `/api/dailies/${danger}/hide`, { reason: 'x' })).status).toBe(403);
     expect((await adm.call('POST', `/api/dailies/${danger}/hide`, { reason: '중복' })).status).toBe(403);
-    expect((await owner.call('POST', `/api/dailies/${danger}/hide`, { reason: '중복' })).status).toBe(200);
-    expect((await adm.call('GET', '/api/inbox')).data.length).toBe(0);
+    // 세정 19차: 사고 기록은 대표도 숨기지 못한다
+    expect((await owner.call('POST', `/api/dailies/${danger}/hide`, { reason: '중복' })).status).toBe(403);
   });
   it('기기 분실: 그 사람 로그인을 끊는다', async () => {
     const { owner, s1 } = await setup();
@@ -1038,4 +1038,51 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
       expect(autoTags(t), t).not.toContain('안전');
   });
 
+});
+
+describe('세정 19차: 운영 개별 허가·사고 원문·소장 부재·1인 명부', () => {
+  it('관리자도 운영 허가 없으면 현장 일보·명부 못 봄, 소유자가 허가하면 봄', async () => {
+    const { owner, s1 } = await setup('허가');
+    const adm = await invite(owner, 'bu@co.kr', 'admin');
+    const admId = (await adm.call('GET', '/api/me')).data.me.id;
+    expect((await adm.call('GET', '/api/site-reports')).status).toBe(403);
+    expect((await adm.call('GET', `/api/site/${s1}/workers`)).status).toBe(403);
+    expect((await adm.call('POST', `/api/members/${admId}/ops`, { on: true })).status).toBe(403); // 스스로 못 켬
+    expect((await owner.call('POST', `/api/members/${admId}/ops`, { on: true })).status).toBe(200);
+    expect((await adm.call('GET', '/api/site-reports')).status).toBe(200);
+    const g = (await owner.call('GET', '/api/grants')).data;
+    expect(g.ops.find((x: any) => x.id === admId).ops).toBe(true);
+    await owner.call('PATCH', `/api/members/${admId}`, { role: 'member' });
+    await owner.call('PATCH', `/api/members/${admId}`, { role: 'admin' });
+    expect((await adm.call('GET', '/api/site-reports')).status).toBe(403); // 등급 내렸다 올리면 허가도 꺼짐
+  });
+  it('반장이 사고 줄을 고쳐 지워도 남고, 소장 긴급 중지는 자기 현장만, 소장 없으면 운영이 반장에게 전달', async () => {
+    const { owner, s1, sa } = await setup('사고');
+    const boss = await invite(owner, 'sojang@co.kr', 'member', [s1]);
+    const c1 = await invite(owner, 'c1@co.kr', 'member', [s1]);
+    const [bossId, c1Id] = await Promise.all([boss, c1].map(async (x) => (await x.call('GET', '/api/me')).data.me.id));
+    await owner.call('PATCH', `/api/sites/${s1}/members/${bossId}`, { canApprove: true });
+    await boss.call('PATCH', `/api/site/${s1}/crew/${c1Id}`, { crew: '철거반' });
+    const d = (await c1.call('POST', '/api/dailies', { siteId: s1, raw: '3층 철거 중 작업자 손가락 끼임' })).data;
+    expect((await c1.call('PATCH', `/api/dailies/${d.id}`, { raw: '특이사항 없음' })).status).toBe(200);
+    const dd = (await c1.call('GET', `/api/dailies/${d.id}`)).data;
+    expect(dd.raw).toContain('[고치기 전 원문]');
+    expect(dd.tags).toContain('안전');
+    expect((await owner.call('POST', `/api/dailies/${d.id}/hide`, { reason: 'x' })).status).toBe(403);
+    // 소장: 자기 현장 긴급 중지는 됨, 보통 지시·남의 현장은 안 됨
+    expect((await boss.call('POST', '/api/orders', { text: '철거 중지', siteId: s1, urgent: true })).status).toBe(200);
+    expect((await boss.call('POST', '/api/orders', { text: '자재 정리', siteId: s1 })).status).toBe(403);
+    expect((await boss.call('POST', '/api/orders', { text: '중지', siteId: sa, urgent: true })).status).toBe(403);
+    // 소장 부재: 운영(소유자)이 보낸 지시를 직접 반장에게
+    const o = (await owner.call('POST', '/api/orders', { text: '내일 반입 동선', siteId: s1 })).data;
+    const fw = await owner.call('POST', `/api/orders/${o.id}/forward`, { siteId: s1 });
+    expect(fw.status).toBe(200);
+    expect((await c1.call('GET', '/api/orders/inbox')).data.open.some((x: any) => x.text.includes('반입'))).toBe(true);
+  });
+  it('1인 현장 담당은 명부를 직접 등록', async () => {
+    const { owner, sa } = await setup('1인명부');
+    const as = await invite(owner, 'as1@co.kr', 'member', [sa]);
+    expect((await as.call('GET', `/api/site/${sa}/workers`)).status).toBe(200);
+    expect((await as.call('POST', `/api/site/${sa}/workers`, { name: '김측량', certNo: 'EDU-2026-0001', consent: true, siteEdu: true })).status).toBe(200);
+  });
 });

@@ -93,7 +93,8 @@ async function workersCard(siteId) {
   const soon = r.workers.filter((w) => w.allowed && w.expiresSoon);
   el.innerHTML = `<b>④ 명부·출입</b> <span class="meta">출입 가능 ${r.allowed} · 승인 대기 ${r.pending} · 막힘 ${r.blocked}</span>
     ${pend.map((w) => `<div class="ord" data-w="${esc(w.id)}"><b>${esc(w.name)}</b> <span class="meta">${esc([w.company, w.crew, w.trade].filter(Boolean).join(' · '))}${w.faceConsent ? ' · 얼굴' : ' · QR ' + esc(w.cardNo)}</span><div class="btns"><button class="small go" data-wa>승인</button></div></div>`).join('')}
-    ${bad.map((w) => `<div class="ord"><span class="warn"><b>${esc(w.name)}</b> 막힘: ${esc(w.blockReason || (w.licenseExpiry ? '자격 만료 ' + w.licenseExpiry : ''))}</span></div>`).join('')}
+    ${bad.map((w) => `<div class="ord" data-w="${esc(w.id)}" data-exp="${esc(w.licenseExpiry)}"><span class="warn"><b>${esc(w.name)}</b> 막힘: ${esc(w.blockReason || (w.licenseExpiry ? '자격 만료 ' + w.licenseExpiry : ''))}</span><div class="btns"><button class="small go" data-wr>다시 승인</button><button class="small" data-wl>퇴사</button></div></div>`).join('')}
+    ${r.allowed ? `<details><summary class="meta">출입 가능 ${r.allowed}명 · 차단·퇴사</summary>${r.workers.filter((w) => w.allowed).map((w) => `<div class="ord" data-w="${esc(w.id)}"><b>${esc(w.name)}</b> <span class="meta">${esc([w.company, w.crew].filter(Boolean).join(' · '))}</span><div class="btns"><button class="small stop" data-wb>차단</button><button class="small" data-wl>퇴사</button></div></div>`).join('')}</details>` : ''}
     ${soon.map((w) => `<div class="meta">${esc(w.name)} 자격 ${esc(w.licenseExpiry)} 만료 예정</div>`).join('')}
     <details><summary class="meta">신규자 등록 (안전교육 자리에서)</summary><form id="wkf">
       <label><input type="checkbox" id="wc"> 개인정보 동의서 받음</label>
@@ -107,6 +108,17 @@ async function workersCard(siteId) {
       <p class="hint">주민번호·계좌·전화번호·이수증 사진은 받지 않습니다. 앱 QR은 법정 전자카드를 대신하지 않습니다.</p></form></details>`;
   el.querySelectorAll('[data-wa]').forEach((b) => b.addEventListener('click', async () => {
     try { await api('POST', `/api/workers/${b.closest('[data-w]').dataset.w}/approve`); toast('승인했습니다. 지금부터 출입할 수 있습니다.'); workersCard(siteId); } catch (e) { toast(e.message); }
+  }));
+  // 막힌 사람 다시 승인: 자격 만료면 새 만료일을 받아 갱신 확인 후 승인. 차단·퇴사는 사유 한 줄
+  el.querySelectorAll('[data-wr]').forEach((b) => b.addEventListener('click', async () => {
+    const row = b.closest('[data-w]'); let licenseExpiry;
+    if (row.dataset.exp && row.dataset.exp < new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10)) { licenseExpiry = (prompt('갱신된 자격 만료일 (예: 2027-12-31)') || '').trim(); if (!licenseExpiry) return; }
+    try { await api('POST', `/api/workers/${row.dataset.w}/approve`, licenseExpiry ? { licenseExpiry } : {}); toast('다시 승인했습니다.'); workersCard(siteId); } catch (e) { toast(e.message); }
+  }));
+  el.querySelectorAll('[data-wb],[data-wl]').forEach((b) => b.addEventListener('click', async () => {
+    const leave = b.hasAttribute('data-wl');
+    const reason = leave ? '퇴사' : (prompt('차단 사유 한 줄') || '').trim(); if (!reason) return;
+    try { await api('POST', `/api/workers/${b.closest('[data-w]').dataset.w}/block`, { reason, leave }); toast(leave ? '퇴사 처리했습니다.' : '차단했습니다. 게이트도 막힙니다.'); workersCard(siteId); } catch (e) { toast(e.message); }
   }));
   $('#wkf')?.addEventListener('submit', async (e) => {
     e.preventDefault();
