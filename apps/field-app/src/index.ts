@@ -6,6 +6,7 @@ import {
 } from './util';
 import { findSensitive, autoTags } from './sensitive';
 import { notify, scheduled } from './alerts';
+import { createOrder, orderRecipients, orderStates, orderSummary, SRC_LABEL, ST_LABEL } from './orders';
 import { DEFAULT_KINDS } from './templates';
 import { tidyDaily, classifySafety } from './ai';
 import { sendMail } from './mail';
@@ -740,8 +741,90 @@ app.post('/api/dailies/:id/feedback', async (c) => {
   if (!d || !inScope(c, d.org_id)) throw new HttpError(404, '일보를 찾을 수 없습니다.');
   await c.env.DB.prepare('INSERT INTO feedback (id,org_id,daily_id,author_id,text,created_at) VALUES (?,?,?,?,?,?)').bind(newId('f_'), d.org_id, d.id, me.id, text, nowIso()).run();
   await audit(c.env, d.org_id, me.id, 'daily.feedback', d.id);
-  if (d.author_id !== me.id) await later(c, notify(c.env, d.org_id, [], { title: `[피드백] ${d.site}`, body: `${me.name}: ${text.slice(0, 100)}`, url: `/#d-${d.id}`, tag: 'fb-' + d.id }, 'test', `fb:${d.id}:${Date.now()}`, d.author_id));
+  // 피드백은 작성자에게 '내려가는 지시'로: 현장 화면 맨 위에 뜨고 [확인]을 눌러야 사라짐
+  if (d.author_id !== me.id) await later(c, createOrder(c.env, { orgId: d.org_id, fromId: me.id, fromName: me.name, text: `${d.site}: ${text}`, toUser: d.author_id, src: 'feedback', refId: d.id, title: `[피드백] ${d.site}` }));
   return c.json({ ok: true });
+});
+
+// ───────── 내려가는 지시: 대표·책임자·운영 → 현장. 기한이 있고 받은 사람은 [했음·진행 중·못 함] 한 번 ─────────
+app.post('/api/orders', async (c) => {
+  const m = mem(c, 'admin');
+  const me = c.get('me');
+  const b = await body(c);
+  const text = str(b.text, 300, '지시').trim();
+  if (!text) throw bad('지시를 적어 주세요.');
+  const saidBy = str(b.saidBy, 40, '지시한 사람', false); // 말로 한 지시를 운영이 대신 올릴 때
+  if (findSensitive(text + ' ' + saidBy).length) throw new HttpError(422, '넣을 수 없는 정보가 있습니다.');
+  const due = b.due ? String(b.due) : kstDay();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(due) || due < kstDay() || due > addDays(kstDay(), 60)) throw bad('기한은 오늘부터 60일 안으로 골라 주세요.');
+  let siteId: string | null = null;
+  if (b.siteId) {
+    const s = await c.env.DB.prepare(`SELECT id FROM sites WHERE id=? AND org_id=? AND state='active'`).bind(String(b.siteId), m.orgId).first<any>();
+    if (!s) throw bad('현장을 찾을 수 없습니다.');
+    siteId = s.id;
+  }
+  const r = await createOrder(c.env, { orgId: m.orgId, fromId: me.id, fromName: me.name, text, due, saidBy, siteId, src: 'order' });
+  await audit(c.env, m.orgId, me.id, 'order.create', r.id, text.slice(0, 80));
+  return c.json({ ok: true, ...r });
+});
+
+// 내가 받은 지시(이 회사, 14일): 아직 안 끝낸 것(안 봄·확인·진행 중) 먼저
+app.get('/api/orders/inbox', async (c) => {
+  const m = mem(c, 'viewer');
+  const me = c.get('me');
+  const since = new Date(Date.now() - 14 * 864e5).toISOString();
+  const rows = (await c.env.DB.prepare(`SELECT o.*, u.name AS from_name, s.name AS site FROM orders o LEFT JOIN users u ON u.id=o.from_id LEFT JOIN sites s ON s.id=o.site_id
+      WHERE o.org_id=? AND o.created_at>=? AND o.from_id<>? ORDER BY o.created_at DESC LIMIT 100`).bind(m.orgId, since, me.id).all<any>()).results;
+  const out: any[] = [];
+  for (const o of rows) {
+    if (!(await orderRecipients(c.env, o)).includes(me.id)) continue;
+    const st = (await orderStates(c.env, o.id)).get(me.id);
+    out.push({ id: o.id, text: o.text, src: o.src, label: SRC_LABEL[o.src] || '지시', from: o.said_by || o.from_name || '', site: o.site || '', due: o.due, at: o.created_at, status: st?.status || 'none', ref: o.ref_id });
+  }
+  const open = out.filter((x) => ['none', 'seen', 'doing'].includes(x.status));
+  return c.json({ open, recent: out.filter((x) => !open.includes(x)).slice(0, 5) });
+});
+
+// 답하기: 확인·진행 중·했음·못 함(이유 꼭). 기록은 쌓기만(지우지 않음). '못 함'은 운영과 보낸 사람에게 바로.
+app.post('/api/orders/:id/ack', async (c) => {
+  const m = mem(c, 'viewer');
+  const me = c.get('me');
+  const b = await body(c);
+  const status = String(b.status || 'seen');
+  if (!['seen', 'doing', 'done', 'cannot'].includes(status)) throw bad('답을 골라 주세요.');
+  const reason = str(b.reason, 200, '이유', false);
+  if (status === 'cannot' && !reason) throw bad('못 하는 이유를 적어 주세요.');
+  if (findSensitive(reason).length) throw new HttpError(422, '넣을 수 없는 정보가 있습니다.');
+  const o = await c.env.DB.prepare('SELECT o.*, s.name AS site FROM orders o LEFT JOIN sites s ON s.id=o.site_id WHERE o.id=? AND o.org_id=?').bind(c.req.param('id'), m.orgId).first<any>();
+  if (!o || !(await orderRecipients(c.env, o)).includes(me.id)) throw new HttpError(404, '지시를 찾을 수 없습니다.');
+  const cur = (await orderStates(c.env, o.id)).get(me.id);
+  if (cur?.status === 'done' && status !== 'done') throw bad('이미 했음으로 끝낸 지시입니다.');
+  await c.env.DB.prepare('INSERT INTO order_events (order_id,user_id,status,reason,at) VALUES (?,?,?,?,?)').bind(o.id, me.id, status, reason, nowIso()).run();
+  if (status === 'cannot') {
+    const msg = { title: `[못 함] ${me.name}${o.site ? ' · ' + o.site : ''}`, body: `${String(o.text).slice(0, 60)} → ${reason.slice(0, 80)}`, url: '/#orders', tag: 'ordc-' + o.id, urgent: true };
+    await later(c, notify(c.env, o.org_id, ['admin'], msg, 'remind', `ordc:${o.id}:${me.id}`));
+    await later(c, notify(c.env, o.org_id, [], msg, 'remind', `ordc:${o.id}:${me.id}`, o.from_id));
+  }
+  return c.json({ ok: true, status });
+});
+
+// 보낸 지시(운영·책임자·대표): 했음·진행·못 함·안 봄 숫자, 전화 대상, 못 함 이유. 전원 했음이면 끝남.
+app.get('/api/orders/sent', async (c) => {
+  const m = mem(c, 'admin');
+  const since = new Date(Date.now() - 14 * 864e5).toISOString();
+  const rows = (await c.env.DB.prepare(`SELECT o.*, u.name AS from_name, s.name AS site FROM orders o LEFT JOIN users u ON u.id=o.from_id LEFT JOIN sites s ON s.id=o.site_id WHERE o.org_id=? AND o.created_at>=? ORDER BY o.created_at DESC LIMIT 40`).bind(m.orgId, since).all<any>()).results;
+  const names = async (ids: string[]) => ids.length ? new Map((await c.env.DB.prepare(`SELECT id, name FROM users WHERE id IN (${ids.map(() => '?').join(',')})`).bind(...ids).all<any>()).results.map((r: any) => [r.id, r.name])) : new Map();
+  const out = [];
+  for (const o of rows) {
+    const s = await orderSummary(c.env, o);
+    const nm = await names([...new Set([...s.call.slice(0, 10), ...s.cannot.slice(0, 10).map((x) => x.user), ...(o.to_user ? [o.to_user] : [])])]);
+    out.push({ id: o.id, text: o.text, label: SRC_LABEL[o.src] || '지시', from: o.said_by ? `${o.said_by}(대신 ${o.from_name || ''})` : o.from_name || '', to: o.to_user ? nm.get(o.to_user) || '' : o.site || (o.to_role === 'admin' ? '운영' : '회사 전체'),
+      due: o.due, at: o.created_at, total: s.total, done: s.done, doing: s.doing, cannot: s.cannot.length, none: s.none, overdue: s.overdue, closed: s.closed,
+      call: s.call.slice(0, 10).map((u) => nm.get(u) || ''), reasons: s.cannot.slice(0, 10).map((x) => ({ who: nm.get(x.user) || '', reason: x.reason })) });
+  }
+  // 끝난 지시는 아래로
+  out.sort((a: any, b: any) => (a.closed ? 1 : 0) - (b.closed ? 1 : 0));
+  return c.json(out);
 });
 
 app.patch('/api/dailies/:id', async (c) => {
@@ -783,7 +866,7 @@ app.post('/api/dailies/:id/review', async (c) => {
   await c.env.DB.prepare('UPDATE dailies SET state=?, reviewer_id=?, review_note=?, reviewed_at=?, updated_at=? WHERE id=?')
     .bind(state, me.id, note, nowIso(), nowIso(), d.id).run();
   await audit(c.env, m.orgId, me.id, `daily.${action}`, d.id, note);
-  if (action === 'return') await later(c, notify(c.env, m.orgId, [], { title: '[반려] 일보를 고쳐 주세요', body: note.slice(0, 120), url: `/#d-${d.id}`, tag: 'ret-' + d.id }, 'anomaly', `ret:${d.id}:${nowIso()}`, d.author_id));
+  if (action === 'return') await later(c, createOrder(c.env, { orgId: m.orgId, fromId: me.id, fromName: me.name, text: `일보를 고쳐 주세요: ${note}`, toUser: d.author_id, src: 'return', refId: d.id, title: '[반려] 일보를 고쳐 주세요' }));
   return c.json({ ok: true, state });
 });
 
@@ -831,6 +914,11 @@ app.post('/api/decisions/:id/decide', async (c) => {
   if (!r.meta.changes) throw new HttpError(404, '안건을 찾을 수 없습니다.');
   await audit(c.env, m.orgId, c.get('me').id, `decision.${status}`, c.req.param('id'), `${prev?.status || ''}→${status} ${comment}`.trim());
   // 남의 결정을 바꾸면 앞 결정자에게 알림
+  // Go/Stop은 운영에게 '내려가는 지시'로: 운영이 받아 현장에 전한다(전하지 않으면 독촉·전화 대상)
+  if (status === 'go' || status === 'stop') {
+    const dq = await c.env.DB.prepare('SELECT title FROM decisions WHERE id=?').bind(c.req.param('id')).first<any>();
+    await later(c, createOrder(c.env, { orgId: m.orgId, fromId: c.get('me').id, fromName: c.get('me').name, text: `${dq?.title || ''}: ${status === 'go' ? 'Go' : 'Stop'}${comment ? ' — ' + comment : ''}`, toRole: 'admin', src: 'decision', refId: c.req.param('id'), title: `[결정 ${status === 'go' ? 'Go' : 'Stop'}] 현장에 전해 주세요` }));
+  }
   if (prev?.decided_by && prev.decided_by !== c.get('me').id && prev.status !== status)
     await later(c, notify(c.env, m.orgId, [], { title: '[결정 바뀜] 내가 결정한 안건', body: `${c.get('me').name}님이 ${prev.status}→${status}로 바꿨습니다. ${comment}`.slice(0, 120), url: `/#q-${c.req.param('id')}`, tag: 'qc-' + c.req.param('id'), urgent: true }, 'decision', `qc:${c.req.param('id')}:${Date.now()}`, prev.decided_by));
   return c.json({ ok: true });

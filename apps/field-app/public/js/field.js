@@ -1,5 +1,5 @@
 // 현장 한 화면: 현장·날짜는 저절로, 말하고(또는 적고) 사진 찍고 "올리기" 한 번. 더 할 말이 생기면 같은 화면에서 또 올리면 오늘 일보에 이어 붙는다.
-import { $, esc, api, S, store, mine, toast, today, addDay, uid, writable, sendOrKeep, keptLine, shrinkPhoto, attachMic, V, STATE } from './core.js';
+import { $, esc, api, S, store, mine, toast, today, addDay, uid, writable, sendOrKeep, keptLine, shrinkPhoto, attachMic, V, STATE, ordersBox } from './core.js';
 import { findSensitiveDetail, maskSensitive, autoTags } from '../lib/rules.js';
 
 export async function viewField(site) {
@@ -16,6 +16,7 @@ export async function viewField(site) {
 
   V.innerHTML = `
   ${sites.length > 1 ? `<div class="chips" id="sites">${sites.map((s) => `<button data-s="${esc(s.id)}" aria-pressed="${s.id === site.id}">${esc(s.name)}</button>`).join('')}</div>` : `<p class="sitename">${esc(site.name)}</p>`}
+  <div id="ordBox"></div>
   <div id="retBox"></div>
   <div id="todayBox" class="card today"><span class="meta">오늘 일보 불러오는 중…</span></div>
   <form id="f" class="write">
@@ -37,6 +38,7 @@ export async function viewField(site) {
     <p id="st" class="hint" role="status"></p>
   </form>`;
 
+  ordersBox($('#ordBox'));
   // 반려된 일보는 첫 화면 맨 위에(알림을 안 켜도 보이게)
   api('GET', '/api/board').then((b) => { const r = (b.returned || []); if (r.length) $('#retBox').innerHTML = `<div class="card warn"><b>반려 ${r.length}건 — 눌러서 고쳐 주세요</b>${r.map((x) => `<a class="meta" style="display:block" href="#d-${esc(x.id)}">${esc(x.day.slice(5))} ${esc(x.site)}: ${esc(x.review_note || '')}</a>`).join('')}</div>`; }).catch(() => {});
   const raw = $('#raw'), cnt = $('#cnt');

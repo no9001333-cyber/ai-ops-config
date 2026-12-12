@@ -67,12 +67,13 @@ const ICON = {
   inbox: '<svg viewBox="0 0 24 24"><path d="M4 13l3-8h10l3 8v6H4zM4 13h5l1 2h4l1-2h5"/></svg>',
   list: '<svg viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg>',
   admin: '<svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-4 4-6 8-6s7 2 8 6"/></svg>',
+  orders: '<svg viewBox="0 0 24 24"><path d="M3 10v4h4l6 5V5L7 10zM16 9a4 4 0 010 6M18.5 6.5a8 8 0 010 11"/></svg>',
 };
 // 보고 화면(소유자 기본): 현장 판·기록 두 개만. 운영 화면은 [운영 화면]으로 따로.
 export const reportMode = () => isAdmin() && store.get(mine('mode'), isOwner() ? 'report' : 'ops') === 'report';
 export function tabsFor() {
   const t = [];
-  if (reportMode()) return [['home', '현장'], ['list', '기록']];
+  if (reportMode()) return [['home', '현장'], ['orders', '지시'], ['list', '기록']];
   if (isAdmin()) t.push(['report', '보고 화면']);
   if (canApproveAny()) t.push(['inbox', '처리함']);
   if (writable().length) t.push(['write', isAdmin() ? '쓰기' : '오늘 일보']);
@@ -129,6 +130,7 @@ export async function route() {
     }
     if ((name === 'go' || name === 'q') && isAdmin()) return (await load('owner')).viewGo(arg);
     if (name === 'home' && isAdmin()) return (await load('owner')).viewOverview();
+    if (name === 'orders' && isAdmin()) return (await load('owner')).viewOrders();
     if (name === 'inbox' && canApproveAny()) return (await load('inbox')).viewInbox();
     if (name === 'd') return (await load('views')).viewDaily(arg);
     if (name === 'admin' && isAdmin()) return (await load('admin')).viewAdmin(arg || 'members');
@@ -259,3 +261,33 @@ addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); S.install =
 $('#orgBtn').addEventListener('click', () => (location.hash = '#me'));
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 loadMe().then(() => { route(); flushOutbox(); }).catch((e) => { V.innerHTML = `<p class="warn">${esc(e.message)}</p><div class="btns"><button id="rl">다시 시도</button></div>`; $('#rl').addEventListener('click', () => location.reload()); });
+
+
+// ───────── 받은 지시(대표·책임자·운영 → 나): 화면 맨 위. 누르는 것 하나로 답함 ─────────
+export async function ordersBox(el) {
+  if (!el) return;
+  let r; try { r = await api('GET', '/api/orders/inbox'); } catch { return; }
+  const draw = () => {
+    if (!r.open.length) { el.innerHTML = ''; return; }
+    el.innerHTML = `<div class="card orders"><b>받은 지시 ${r.open.length}건</b>${r.open.map((o) => `<div class="ord" data-o="${esc(o.id)}">
+      <div><span class="tag ${o.src === 'return' ? 'hot' : 'pending'}">${esc(o.label)}</span> ${esc(o.text)}</div>
+      <div class="meta">${esc(o.from)}${o.site ? ' · ' + esc(o.site) : ''} · 기한 ${esc(o.due.slice(5))}${o.due < today() ? ' <b class="warn">지남</b>' : ''}${o.status === 'doing' ? ' · 진행 중' : ''}</div>
+      <div class="btns"><button class="small go" data-s="done">했음</button><button class="small" data-s="doing">진행 중</button><button class="small stop" data-s="cannot">못 함</button>${o.ref && (o.src === 'return' || o.src === 'feedback') ? `<a class="small" href="#d-${esc(o.ref)}">일보 보기</a>` : ''}</div></div>`).join('')}</div>`;
+  };
+  draw();
+  // 화면에 뜬 것만으로 '확인'(안 봄 → 확인) — 보낸 쪽에서 안 본 사람과 본 사람을 가른다
+  for (const o of r.open.filter((x) => x.status === 'none')) api('POST', `/api/orders/${o.id}/ack`, { status: 'seen' }).then(() => { o.status = 'seen'; }).catch(() => {});
+  el.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-s]'); if (!b) return;
+    const id = b.closest('[data-o]').dataset.o;
+    let reason = '';
+    if (b.dataset.s === 'cannot') { reason = (prompt('못 하는 이유를 한 줄로 적어 주세요. 운영이 바로 받습니다.') || '').trim(); if (!reason) return; }
+    try {
+      await api('POST', `/api/orders/${id}/ack`, { status: b.dataset.s, reason });
+      const o = r.open.find((x) => x.id === id);
+      if (b.dataset.s === 'doing') o.status = 'doing'; else r.open = r.open.filter((x) => x.id !== id);
+      toast(b.dataset.s === 'done' ? '했음으로 남겼습니다.' : b.dataset.s === 'doing' ? '진행 중으로 남겼습니다.' : '못 함과 이유를 운영에 보냈습니다.');
+      draw();
+    } catch (er) { toast(er.message); }
+  });
+}

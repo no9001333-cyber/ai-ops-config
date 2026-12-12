@@ -122,3 +122,9 @@ a.btn{display:inline-flex;align-items:center;min-height:44px;padding:0 16px;bord
 .qrow .chips{margin:0}
 .qrow .meta{flex-basis:100%;padding-left:70px}
 .hint.due{font-weight:600;color:var(--ink,#222)}
+/* 받은 지시·보낸 지시 */
+.card.orders{border-left:4px solid #e2a23b}
+.ord{padding:8px 0;border-top:1px solid #eee}.ord:first-of-type{border-top:0}
+.ord .btns{margin-top:6px}
+.ocnt{margin:4px 0}
+.card.done{opacity:.65}

@@ -320,6 +320,40 @@ describe('세정 베타 보완: 사무·광고 문장 오탐', () => {
       expect(autoTags(t), t).toContain('안전');
   });
 });
+describe('내려가는 지시', () => {
+  it('현장 전체 지시 → 받은 사람만 보고, 했음·못 함(이유 꼭) 숫자·전원 했음이면 끝남, 피드백·반려·결정도 지시로', async () => {
+    const { owner, s1 } = await setup('지시');
+    const w1 = await invite(owner, 'o1@co.kr', 'member', [s1]);
+    const w2 = await invite(owner, 'o2@co.kr', 'member', [s1]);
+    const out = await invite(owner, 'o3@co.kr', 'member', []); // 다른 현장 없음 → 현장 지시 안 받음
+    const r = await owner.call('POST', '/api/orders', { text: '3층 개구부 덮개 다시 확인', siteId: s1, saidBy: '대표' });
+    expect(r.data.recipients).toBe(2);
+    expect((await out.call('GET', '/api/orders/inbox')).data.open.length).toBe(0);
+    const ib = (await w1.call('GET', '/api/orders/inbox')).data.open;
+    expect(ib[0].from).toBe('대표');
+    expect((await w1.call('POST', `/api/orders/${ib[0].id}/ack`, { status: 'cannot' })).status).toBe(400); // 이유 없이 못 함 안 됨
+    expect((await w1.call('POST', `/api/orders/${ib[0].id}/ack`, { status: 'cannot', reason: '덮개 자재 없음' })).status).toBe(200);
+    expect((await out.call('POST', `/api/orders/${ib[0].id}/ack`, { status: 'done' })).status).toBe(404);
+    expect((await w1.call('POST', '/api/orders', { text: 'x' })).status).toBe(403); // 직원은 지시 못 보냄
+    let sent = (await owner.call('GET', '/api/orders/sent')).data.find((o: any) => o.id === r.data.id);
+    expect([sent.done, sent.cannot, sent.none, sent.closed]).toEqual([0, 1, 1, false]);
+    expect(sent.reasons[0].reason).toBe('덮개 자재 없음');
+    await w1.call('POST', `/api/orders/${ib[0].id}/ack`, { status: 'done' });
+    await w2.call('POST', `/api/orders/${ib[0].id}/ack`, { status: 'done' });
+    expect((await w2.call('POST', `/api/orders/${ib[0].id}/ack`, { status: 'doing' })).status).toBe(400); // 끝낸 건 되돌리지 않음
+    sent = (await owner.call('GET', '/api/orders/sent')).data.find((o: any) => o.id === r.data.id);
+    expect([sent.done, sent.closed]).toEqual([2, true]);
+    // 피드백·반려는 작성자에게 지시로
+    const d = (await w1.call('POST', '/api/dailies', { siteId: s1, raw: '오늘 진행: 정상\n101동 입선' })).data;
+    await owner.call('POST', `/api/dailies/${d.id}/feedback`, { text: '내일 사진 더 붙여 주세요' });
+    await owner.call('POST', `/api/dailies/${d.id}/review`, { action: 'return', note: '인원 빠짐' });
+    const labels = (await w1.call('GET', '/api/orders/inbox')).data.open.map((o: any) => o.src).sort();
+    expect(labels).toEqual(expect.arrayContaining(['feedback']));
+    // 기한은 오늘 이전 안 됨
+    expect((await owner.call('POST', '/api/orders', { text: 'y', due: addDays(TODAY, -1) })).status).toBe(400);
+  });
+});
+
 describe('세정 베타 보완: 결정권·팀 승인', () => {
   it('소유자는 계열사 대표를 소유자로 초대해 그 회사 안건을 직접 결정하게 한다', async () => {
     const { owner } = await setup();

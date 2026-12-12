@@ -1,5 +1,5 @@
 // AS 방문 한 화면: 방문 한 건 = 카드 하나. 장소 고르고, 말하고, 결과 누르고, 서명 받고 "저장하고 다음".
-import { $, esc, api, store, mine, toast, today, addDay, nowHM, uid, writable, sendOrKeep, keptLine, shrinkPhoto, attachMic, V } from './core.js';
+import { $, esc, api, store, mine, toast, today, addDay, nowHM, uid, writable, sendOrKeep, keptLine, shrinkPhoto, attachMic, V, ordersBox } from './core.js';
 import { findSensitiveDetail, maskSensitive, autoTags } from '../lib/rules.js';
 
 const RESULT = [['done', '완료'], ['revisit', '재방문'], ['quote', '견적']];
@@ -19,6 +19,7 @@ export async function viewAS(site) {
 
   V.innerHTML = `
   ${sites.length > 1 ? `<div class="chips" id="sites">${sites.map((s) => `<button data-s="${esc(s.id)}" aria-pressed="${s.id === site.id}">${esc(s.name)}</button>`).join('')}</div>` : `<p class="sitename">${esc(site.name)}</p>`}
+  <div id="ordBox"></div>
   <div id="retBox"></div>
   ${fixDay() !== today() ? `<p class="warn">${esc(fixDay())} 일보 보완 중입니다. 저장하면 그날로 들어갑니다. <button type="button" class="link" id="toToday">오늘로</button></p>` : ''}
   <div id="todayBox" class="card today"><span class="meta">오늘 방문 불러오는 중…</span></div>

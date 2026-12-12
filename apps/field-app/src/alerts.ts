@@ -3,6 +3,7 @@
 import type { Env, Role } from './util';
 import { kstDay, kstTime, addDays, nowIso } from './util';
 import { sendPush, type PushMessage } from './push';
+import { orderRemind, orderTrouble } from './orders';
 
 export type AlertKind = 'safety' | 'decision' | 'deadline' | 'anomaly' | 'summary' | 'remind' | 'test';
 const DAILY_CAP = 3;
@@ -135,6 +136,8 @@ export async function ceoReport(env: Env) {
     if (ok?.late) parts.push(`지연 ${ok.late}곳`);
     if (ok?.safe) parts.push(`안전 ${ok.safe}건(조치 확인됨)`);
     if (dec) parts.push(`결정 기다림 ${dec}건`);
+    const ot = await orderTrouble(env, o.id);
+    if (ot) parts.push(`지시 기한 지남·못 함 ${ot}건`);
     if (left) parts.push(`운영 확인 중 ${left}건`);
     await notify(env, o.id, ['owner'], { title: `[아침 보고] ${o.name}`, body: parts.join(' · '), url: '/#home', tag: 'ceo-' + o.id }, 'summary', `ceo:${o.id}:${day}`);
   }
@@ -145,7 +148,8 @@ export async function scheduled(event: { cron: string; scheduledTime?: number },
   const t = kstTime(new Date(event.scheduledTime || Date.now())).slice(0, 5);
   const S = SCHEDULE;
   const job = (async () => {
-    if (t === S.fieldRemind) await fieldRemind(env);
+    await orderRemind(env, 1); // 지시 1차 독촉(1시간 뒤 안 봄)은 30분마다 살핌
+    if (t === S.fieldRemind) { await fieldRemind(env); await orderRemind(env, 2); }
     if (t === S.fieldLate) await fieldRemind(env, true);
     if (t === S.opsRemind) await opsRemind(env);
     if (t === S.lead) await summaryAlerts(env);
