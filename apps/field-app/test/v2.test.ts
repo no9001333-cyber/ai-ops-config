@@ -126,6 +126,7 @@ describe('관리자 처리함', () => {
   it('안전 표시 먼저, 한꺼번에 승인, 자기 것은 건너뜀, 숨기기', async () => {
     const { owner, s1 } = await setup();
     const adm = await invite(owner, 'a@co.kr', 'admin');
+    await owner.call('POST', `/api/members/${(await adm.call('GET', '/api/me')).data.me.id}/ops`, { on: true }); // 운영 허가(세정 19차)
     const w = await invite(owner, 'w@co.kr', 'member', [s1]);
     const w2 = await invite(owner, 'w2@co.kr', 'member', [s1]);
     const plain = (await w.call('POST', '/api/dailies', { siteId: s1, raw: '배관 입선' })).data.id;
@@ -175,6 +176,7 @@ describe('대표 하루 한 장', () => {
     const { owner, s1 } = await setup();
     await owner.call('POST', '/api/dailies', { siteId: s1, raw: '배관' });
     const adm = await invite(owner, 'a@co.kr', 'admin');
+    await owner.call('POST', `/api/members/${(await adm.call('GET', '/api/me')).data.me.id}/ops`, { on: true }); // 운영 허가(세정 19차)
     expect((await adm.call('GET', '/api/export/all.json')).status).toBe(403);
     const r = await owner.call('GET', '/api/export/all.json');
     expect(r.data.dailies.length).toBe(1);
@@ -496,6 +498,8 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
     const admId = (await adm.call('GET', '/api/me')).data.me.id;
     await owner.call('PATCH', `/api/sites/${sa}/members/${admId}`, { canApprove: true });
     await w.call('POST', '/api/dailies', { siteId: s1, raw: '케이블 포설' });
+    expect((await adm.call('GET', '/api/inbox')).data.length).toBe(0); // 운영 허가 전에는 자기 현장만(세정 19차)
+    await owner.call('POST', `/api/members/${admId}/ops`, { on: true });
     expect((await adm.call('GET', '/api/inbox')).data.length).toBe(1);
     expect((await adm.call('GET', '/api/inbox?mine=1')).data.length).toBe(0);
   });
@@ -1073,6 +1077,16 @@ describe('세정 19차: 운영 개별 허가·사고 원문·소장 부재·1인
     expect((await boss.call('POST', '/api/orders', { text: '철거 중지', siteId: s1, urgent: true })).status).toBe(200);
     expect((await boss.call('POST', '/api/orders', { text: '자재 정리', siteId: s1 })).status).toBe(403);
     expect((await boss.call('POST', '/api/orders', { text: '중지', siteId: sa, urgent: true })).status).toBe(403);
+    expect((await c1.call('POST', '/api/orders', { text: '중지', siteId: s1, urgent: true })).status).toBe(403); // 반장은 승인권 없음(2회차 버그)
+    // 확정된 1장 뒤 반장이 고쳐 넣은 사고도 1장에 붙음
+    await boss.call('POST', `/api/site/${s1}/report`, { raw: '철거 진행', people: 3 });
+    const d2 = (await c1.call('POST', '/api/dailies', { siteId: s1, raw: '오후 정리 작업' })).data;
+    await c1.call('PATCH', `/api/dailies/${d2.id}`, { raw: '오후 정리 중 비계에서 추락할 뻔함' });
+    const tt = (await boss.call('GET', `/api/site/${s1}/today`)).data;
+    expect(tt.report.raw).toContain('추락할 뻔');
+    // 소장이 다시 확정하며 사고 줄을 빼도 남음
+    await boss.call('POST', `/api/site/${s1}/report`, { raw: '철거 진행 정상', people: 3 });
+    expect((await boss.call('GET', `/api/site/${s1}/today`)).data.report.raw).toContain('추락할 뻔');
     // 소장 부재: 운영(소유자)이 보낸 지시를 직접 반장에게
     const o = (await owner.call('POST', '/api/orders', { text: '내일 반입 동선', siteId: s1 })).data;
     const fw = await owner.call('POST', `/api/orders/${o.id}/forward`, { siteId: s1 });

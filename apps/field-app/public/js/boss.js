@@ -32,7 +32,7 @@ export async function viewSite(siteId) {
     <b>② 받은 지시 → 반장에게</b>
     ${t.orders.length ? t.orders.map((o) => `<div class="ord" data-o="${esc(o.id)}">
       <div>${esc(o.text)}</div><div class="meta">${esc(o.from)} · 기한 ${esc(o.due.slice(5))}${o.crew ? ` · 반장 했음 ${o.crew.done}/${o.crew.total}${o.crew.cannot ? ` · <b class="warn">못 함 ${o.crew.cannot}</b>` : ''}${o.crew.none ? ` · 안 봄 ${o.crew.none}` : ''}` : ''}</div>
-      <div class="btns">${o.forwarded ? '' : '<button class="small main" data-f>반장에게 전달</button>'}<button class="small go" data-s="done">했음</button><button class="small stop" data-s="cannot">못 함</button></div></div>`).join('') : '<p class="meta">받은 지시가 없습니다.</p>'}
+      <div class="btns">${o.forwarded ? '' : `<button class="small main" data-f>${o.proxy ? '소장 대신 반장에게 전달' : '반장에게 전달'}</button>`}${o.proxy ? '' : '<button class="small go" data-s="done">했음</button><button class="small stop" data-s="cannot">못 함</button>'}</div></div>`).join('') : '<p class="meta">받은 지시가 없습니다.</p>'}
   </section>
 
   <section class="card">

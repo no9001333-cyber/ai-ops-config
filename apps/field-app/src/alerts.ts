@@ -38,7 +38,8 @@ export async function notify(env: Env, orgId: string, roles: (Role | 'ops' | `bo
   users = [...new Map(users.map((u) => [u.user_id, u])).values()];
   let sent = 0;
   for (const u of users) {
-    const k = `${key}:${u.user_id}`;
+    // 사고 알림은 회사 표시를 붙여 회사마다 상한을 센다(여러 회사 소유자가 한 회사 사고 때문에 다른 회사 사고를 놓치지 않게)
+    const k = kind === 'safety' ? `${key}@${orgId}:${u.user_id}` : `${key}:${u.user_id}`;
     if (await env.DB.prepare('SELECT 1 FROM alerts_sent WHERE key=?').bind(k).first()) continue;
     if (kind === 'nag') {
       // 독촉은 같은 종류·같은 현장(이름표 앞 두 칸)마다 하루 2번 — 현장 둘 맡은 소장이 두 번째 현장 독촉을 못 받던 것 고침
@@ -46,8 +47,8 @@ export async function notify(env: Env, orgId: string, roles: (Role | 'ops' | `bo
       const n = await env.DB.prepare(`SELECT COUNT(*) AS n FROM alerts_sent WHERE user_id=? AND day=? AND kind='nag' AND key LIKE ?`).bind(u.user_id, day, scope).first<any>();
       if (n.n >= NAG_CAP) continue;
     } else if (kind === 'safety') {
-      // 사고는 한 사람에게 하루 20건까지 낱개로, 넘으면 아침 보고 숫자로(여러 회사 대표 휴대폰이 수백 번 울리지 않게)
-      const n = await env.DB.prepare(`SELECT COUNT(*) AS n FROM alerts_sent WHERE user_id=? AND day=? AND kind='safety'`).bind(u.user_id, day).first<any>();
+      // 사고는 한 사람·한 회사에 하루 20건까지 낱개로, 넘으면 대표 판·아침 보고 숫자로(휴대폰이 수백 번 울리지 않게)
+      const n = await env.DB.prepare(`SELECT COUNT(*) AS n FROM alerts_sent WHERE user_id=? AND day=? AND kind='safety' AND key LIKE ?`).bind(u.user_id, day, `%@${orgId}:%`).first<any>();
       if (n.n >= SAFETY_CAP) continue;
     } else if (!urgent && kind !== 'summary' && kind !== 'remind') {
       const n = await env.DB.prepare(`SELECT COUNT(*) AS n FROM alerts_sent WHERE user_id=? AND day=? AND kind NOT IN ('safety','summary','test','decision','remind','nag')`).bind(u.user_id, day).first<any>();
@@ -133,7 +134,8 @@ export async function fieldRemind(env: Env, late = false) {
   // 현장마다: 두 현장을 맡은 반장이 한 곳만 써도 나머지 현장 독촉은 간다
   const rows = (await env.DB.prepare(`SELECT DISTINCT s.org_id, s.id AS site_id, s.name AS site, sm.user_id FROM site_members sm JOIN sites s ON s.id=sm.site_id
       JOIN members m ON m.org_id=s.org_id AND m.user_id=sm.user_id AND m.status='active' AND m.role='member'
-    WHERE s.state='active' AND NOT EXISTS (SELECT 1 FROM dailies d WHERE d.org_id=s.org_id AND d.site_id=s.id AND d.author_id=sm.user_id AND d.day=? AND d.hidden=0)`).bind(day).all<any>()).results;
+    WHERE s.state='active' AND sm.can_approve=0 AND NOT EXISTS (SELECT 1 FROM dailies d WHERE d.org_id=s.org_id AND d.site_id=s.id AND d.author_id=sm.user_id AND d.day=? AND d.hidden=0)
+      AND NOT EXISTS (SELECT 1 FROM site_reports r WHERE r.site_id=s.id AND r.day=?)`).bind(day, day).all<any>()).results; // 소장은 반장 독촉 대신 소장 독촉만, 1장 확정된 현장은 독촉 끝
   for (const r of rows) await notify(env, r.org_id, [], late
     ? { title: `[마감 지남] ${r.site} 일보`, body: `${SCHEDULE.fieldClose} 마감이 지났습니다. 어제 계획·오늘 진행만 눌러도 됩니다.`, url: '/#write', tag: 'remind-field', urgent: true }
     : { title: `${r.site} 일보 아직 안 올라왔습니다`, body: `${SCHEDULE.fieldClose}까지: 어제 계획대로? 오늘 진행? 오늘 어디서 무엇을?`, url: '/#write', tag: 'remind-field' }, 'nag', `rf:${r.site_id}:${day}:${late ? 2 : 1}`, r.user_id);
@@ -182,8 +184,8 @@ export async function ceoReport(env: Env) {
     const repSafe = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM site_reports r WHERE org_id=? AND day=? AND tags LIKE '%안전%' AND NOT EXISTS (SELECT 1 FROM dailies d WHERE d.site_id=r.site_id AND d.day=r.day AND d.hidden=0 AND d.tags LIKE '%안전%')`).bind(o.id, day).first<any>()).n;
     const left = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies WHERE org_id=? AND day<=? AND state='pending' AND hidden=0`).bind(o.id, day).first<any>()).n;
     const dec = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM decisions WHERE org_id=? AND status='pending'`).bind(o.id).first<any>()).n;
-    const sr = await env.DB.prepare(`SELECT COUNT(*) AS s, COALESCE(SUM(people),0) AS p, SUM(tags LIKE '%지연%') AS late, SUM(tags LIKE '%대신확정%') AS proxy FROM site_reports WHERE org_id=? AND day=? AND state='approved'`).bind(o.id, day).first<any>();
-    const solo = await env.DB.prepare(`SELECT COUNT(DISTINCT site_id) AS s FROM dailies d WHERE org_id=? AND day=? AND state='approved' AND hidden=0 AND NOT EXISTS (SELECT 1 FROM site_members b WHERE b.site_id=d.site_id AND b.can_approve=1) AND NOT EXISTS (SELECT 1 FROM site_reports r WHERE r.site_id=d.site_id AND r.day=d.day)`).bind(o.id, day).first<any>();
+    const sr = await env.DB.prepare(`SELECT COUNT(*) AS s, COALESCE(SUM(people),0) AS p, SUM(tags LIKE '%지연%') AS late, SUM(tags LIKE '%대신확정%') AS proxy FROM site_reports r WHERE org_id=? AND day=? AND state='approved' AND EXISTS (SELECT 1 FROM sites s WHERE s.id=r.site_id AND s.state='active')`).bind(o.id, day).first<any>();
+    const solo = await env.DB.prepare(`SELECT COUNT(DISTINCT site_id) AS s FROM dailies d WHERE org_id=? AND day=? AND state='approved' AND hidden=0 AND NOT EXISTS (SELECT 1 FROM site_members b WHERE b.site_id=d.site_id AND b.can_approve=1) AND NOT EXISTS (SELECT 1 FROM site_reports r WHERE r.site_id=d.site_id AND r.day=d.day) AND EXISTS (SELECT 1 FROM sites s WHERE s.id=d.site_id AND s.state='active')`).bind(o.id, day).first<any>();
     const done = (sr?.s || 0) + (solo?.s || 0);
     const parts = [`확정 ${done}/${sites}개 현장${sr?.p ? ` · ${sr.p}명` : ''}`];
     const safeN = (safe?.n || 0) + repSafe;
