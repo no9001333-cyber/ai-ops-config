@@ -1,5 +1,5 @@
 // 현장 한 화면: 현장·날짜는 저절로, 말하고(또는 적고) 사진 찍고 "올리기" 한 번. 더 할 말이 생기면 같은 화면에서 또 올리면 오늘 일보에 이어 붙는다.
-import { $, esc, api, S, store, mine, toast, today, addDay, uid, writable, sendOrKeep, shrinkPhoto, attachMic, V, STATE } from './core.js';
+import { $, esc, api, S, store, mine, toast, today, addDay, uid, writable, sendOrKeep, outbox, shrinkPhoto, attachMic, V, STATE } from './core.js';
 import { findSensitiveDetail, maskSensitive, autoTags } from '../lib/rules.js';
 
 export async function viewField(site) {
@@ -77,16 +77,19 @@ export async function viewField(site) {
   // 오늘 이미 올린 것: 한 화면에서 확인(따로 들어가 볼 필요 없음)
   async function loadToday() {
     const box = $('#todayBox');
+    // 휴대폰에 보관된 글이 있으면 한 줄로 늘 보이게(다시 들어가 확인하지 않아도 되게)
+    const keep = await outbox.count().catch(() => 0);
+    const kept = keep ? `<p class="meta warn" id="kept">전송 대기 ${keep}건 · 연결되면 저절로 보냅니다</p>` : '';
     try {
       const rows = await api('GET', `/api/dailies?mine=1&site=${encodeURIComponent(site.id)}&from=${day}&to=${day}&limit=5`);
       const d = rows[0];
-      if (!d) { box.innerHTML = `<span class="meta">${day === today() ? '오늘' : day} 아직 올린 것이 없습니다.</span>`; return; }
+      if (!d) { box.innerHTML = kept + `<span class="meta">${day === today() ? '오늘' : day} 아직 올린 것이 없습니다.</span>`; return; }
       const lines = d.raw.split('\n');
-      box.innerHTML = `<div class="row"><b>${day === today() ? '오늘' : day} 올린 것 ${lines.length}번</b><span class="tag ${d.state}">${STATE[d.state]}</span></div>
+      box.innerHTML = kept + `<div class="row"><b>${day === today() ? '오늘' : day} 올린 것 ${lines.length}번</b><span class="tag ${d.state}">${STATE[d.state]}</span></div>
         ${d.state === 'returned' ? `<p class="warn">반려: ${esc(d.reviewNote)} — 아래에 고칠 내용을 말하고 올리면 다시 확인 요청됩니다.</p>` : ''}
         <div class="lines">${lines.slice(-3).map((l) => `<div>${esc(l)}</div>`).join('')}${lines.length > 3 ? `<a href="#d-${esc(d.id)}" class="meta">전체 보기</a>` : ''}</div>
         ${d.tags.length ? `<div>${d.tags.map((t) => `<span class="tag ${t === '안전' ? 'hot' : 'pending'}">${esc(t)}</span>`).join('')}</div>` : ''}`;
-    } catch { box.innerHTML = '<span class="meta">연결이 없어 오늘 올린 것을 못 불러왔습니다. 써서 올리면 휴대폰에 보관했다가 보냅니다.</span>'; }
+    } catch { box.innerHTML = kept + '<span class="meta">연결이 없어 오늘 올린 것을 못 불러왔습니다. 써서 올리면 휴대폰에 보관했다가 보냅니다.</span>'; }
   }
   loadToday();
 

@@ -361,6 +361,7 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
     const ov = (await owner.call('GET', '/api/overview')).data.orgs[0];
     expect(ov.quietPeople[0].startsWith('A현장')).toBe(true);
     expect(ov.quietTotal).toBe(1);
+    expect(ov.board.find((b: any) => b.id === s1).wrote).toBe(true); // 현장 한 줄 판
   });
   it('4회차: 일정 밀림은 안전 아님, 아차·은폐·고정 안 됨은 안전', () => {
     expect(autoTags('납품 다음주로 밀림')).not.toContain('안전');

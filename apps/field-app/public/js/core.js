@@ -135,7 +135,7 @@ export async function route() {
   }
 }
 addEventListener('hashchange', route);
-addEventListener('online', () => { flushOutbox(); if (V.querySelector('#rt')) route(); });
+addEventListener('online', () => { Promise.resolve(flushOutbox()).then(async () => { const k = V.querySelector('#kept'); if (!k) return; const n = await outbox.count(); if (n) k.textContent = `전송 대기 ${n}건 · 연결되면 저절로 보냅니다`; else k.remove(); }).catch(() => {}); if (V.querySelector('#rt')) route(); });
 
 export async function logout() {
   const n = await outbox.count();

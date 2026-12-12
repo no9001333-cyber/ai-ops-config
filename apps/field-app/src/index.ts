@@ -1301,8 +1301,12 @@ app.get('/api/overview', async (c) => {
     const deadlines = [...overdue.slice(0, 10), ...soon.slice(0, 40), ...upcoming.filter((d: any) => d.due > addDays(today, 1)).slice(0, Math.max(5, 20 - soon.length))]; // 오늘·내일 마감은 잘리지 않게(40까지)
     const dueSoon = upcoming.filter((d: any) => d.due <= addDays(today, 1)).length;
     const pending = (await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies WHERE org_id=? AND state='pending' AND hidden=0`).bind(o.id).first<any>()).n;
+    // 현장 한 줄 판: 현장마다 오늘 일보 여부·안전·요청·확인 대기(문제 있는 현장 먼저, 60곳까지)
+    const board = sites.map((s: any) => { const g = got.filter((x: any) => x.site_id === s.id); const t = g.map((x: any) => String(x.tags));
+      return { id: s.id, name: s.name, wrote: g.length > 0, safety: t.filter((x: string) => x.includes('안전')).length, req: t.filter((x: string) => /요청|부족/.test(x)).length, pending: g.filter((x: any) => x.state === 'pending').length }; })
+      .sort((a: any, b: any) => (b.safety - a.safety) || ((a.wrote ? 1 : 0) - (b.wrote ? 1 : 0)) || (b.req - a.req) || a.name.localeCompare(b.name)).slice(0, 60);
     out.push({ id: o.id, name: o.name, role: o.role, canDecide: o.role === 'owner', sites: sites.length, wrote: wrote.size,
-      missing: sites.filter((s: any) => !wrote.has(s.id)).map((s: any) => s.name), pending, signals, decisions, deadlines,
+      missing: sites.filter((s: any) => !wrote.has(s.id)).map((s: any) => s.name), pending, board, signals, decisions, deadlines,
       decisionsTotal: decAll.length, decisionsPending: decAll.filter((d: any) => d.status === 'pending').length, deadlinesTotal: dlAll.length, overdue: overdue.length,
       signalsTotal: got.filter((g: any) => g.tags).length + lateTotal, safetyTotal, dueSoon, decidedToday, quietPeople: quiet.slice(0, 30).map((q: any) => `${q.site} ${q.name}`), quietTotal: quiet.length });
   }

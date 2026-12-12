@@ -17,6 +17,7 @@ export async function viewOverview(focusId = '') {
   ${ps === 'ready' || ps === 'install' ? `<div class="card note"><b>휴대폰 알림</b><p class="meta">${PUSH_TEXT[ps]}</p>${ps === 'ready' ? '<div class="btns"><button class="main" id="pon">알림 켜기</button></div>' : ''}</div>` : ''}
   ${all.map((o) => `<section class="org-block">
     <h2>${esc(o.name)} <span class="meta">일보 ${o.wrote}/${o.sites}${o.pending ? ` · 확인 대기 ${o.pending}` : ''}</span></h2>
+    ${o.board?.length > 1 ? `<table class="board"><tr><th>현장</th><th>일보</th><th>안전</th><th>요청</th></tr>${o.board.map((b, i) => `<tr class="${i >= 8 ? 'more' : ''}" ${i >= 8 ? 'hidden' : ''}><td>${esc(b.name)}</td><td>${b.wrote ? '✓' : '<span class="hot">없음</span>'}</td><td class="${b.safety ? 'hot' : ''}">${b.safety || '·'}</td><td>${b.req || '·'}</td></tr>`).join('')}</table>${o.board.length > 8 ? `<button class="small" data-more>현장 ${o.board.length - 8}곳 더 보기</button>` : ''}` : ''}
     ${o.decisions.map((d) => `<div class="card dec ${d.id === focusId ? 'focus' : ''}" id="q-${esc(d.id)}" data-q="${esc(d.id)}">
       ${d.status === 'hold' ? '<span class="tag pending">보류 중</span> ' : ''}<b>${esc(d.title)}</b>${d.due ? ` <span class="tag ${(dday(d.due) ?? 9) <= 1 ? 'hot' : 'pending'}">${ddLabel(dday(d.due))}</span>` : ''}
       ${d.detail ? `<p class="meta pre">${esc(d.detail)}</p>` : ''}
@@ -31,6 +32,7 @@ export async function viewOverview(focusId = '') {
     ${o.quietTotal ? `<p class="meta">오늘 안 쓴 사람 ${o.quietTotal}명: ${o.quietPeople.map(esc).join(', ')}${o.quietTotal > o.quietPeople.length ? ' 외' : ''}</p>` : ''}
     ${!o.decisions.length && !o.signals.length && !o.deadlines.length && !o.missing.length ? '<p class="empty">특이사항 없음</p>' : ''}
   </section>`).join('') || '<p class="empty">맡은 회사가 없습니다.</p>'}`;
+  V.querySelectorAll('[data-more]').forEach((b) => b.addEventListener('click', () => { b.previousElementSibling.querySelectorAll('tr.more').forEach((r) => (r.hidden = false)); b.remove(); }));
   $('#ogx')?.addEventListener('click', () => { store.set('ownerGuide', 1); $('#og').remove(); });
   $('#pon')?.addEventListener('click', async () => { try { await pushOn(); viewOverview(); } catch (e) { toast(e.message); } });
   if (focusId) document.getElementById('q-' + focusId)?.scrollIntoView({ block: 'center' });
