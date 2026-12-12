@@ -610,7 +610,7 @@ function checkDay(day: string) {
 }
 function tagList(explicit: unknown, ...texts: string[]) {
   const t = new Set(autoTags(texts.join('\n')));
-  if (Array.isArray(explicit)) for (const x of explicit) if (x === '안전' || x === '요청' || x === '날씨') t.add(x);
+  if (Array.isArray(explicit)) for (const x of explicit) if (x === '안전' || x === '요청' || x === '날씨' || x === '지연') t.add(x);
   return [...t];
 }
 async function seenClient(c: C, orgId: string, clientId: unknown): Promise<string | null> {
@@ -725,7 +725,23 @@ app.get('/api/dailies/:id', async (c) => {
   if (!acc.canSee && d.author_id !== c.get('me').id) throw new HttpError(403, '볼 권한이 없습니다.');
   // 고치기 전 원문(이력)은 관리자 이상에게 보인다(사고 원문을 '특이사항 없음'으로 바꿔도 남음)
   const revisions = ROLE_RANK[m.role] >= ROLE_RANK.admin ? (await c.env.DB.prepare('SELECT raw, state, saved_at AS savedAt FROM daily_revisions WHERE daily_id=? ORDER BY saved_at DESC LIMIT 20').bind(d.id).all<any>()).results : [];
-  return c.json({ ...dailyOut(d), canApprove: acc.canApprove, canEdit: d.author_id === c.get('me').id && d.state !== 'approved', revisions });
+  const feedback = (await c.env.DB.prepare('SELECT f.text, f.created_at AS at, u.name AS by FROM feedback f LEFT JOIN users u ON u.id=f.author_id WHERE f.daily_id=? AND f.org_id=? ORDER BY f.created_at').bind(d.id, d.org_id).all<any>()).results;
+  return c.json({ ...dailyOut(d), canApprove: acc.canApprove, canEdit: d.author_id === c.get('me').id && d.state !== 'approved', canFeedback: ROLE_RANK[m.role] >= ROLE_RANK.admin, revisions, feedback });
+});
+
+// 책임자 피드백(보고 화면): 그 회사 소유자·관리자이고 이 휴대폰 범위 안이면 다른 회사 일보에도 남길 수 있다. 쓴 사람에게 알림.
+app.post('/api/dailies/:id/feedback', async (c) => {
+  const me = c.get('me');
+  const b = await body(c);
+  const text = str(b.text, 300, '피드백').trim();
+  if (!text) throw bad('피드백을 적어 주세요.');
+  if (findSensitive(text).length) throw new HttpError(422, '넣을 수 없는 정보가 있습니다.');
+  const d = await c.env.DB.prepare(`SELECT d.id, d.org_id, d.author_id, s.name AS site FROM dailies d JOIN sites s ON s.id=d.site_id JOIN members mm ON mm.org_id=d.org_id AND mm.user_id=? AND mm.status='active' AND mm.role IN ('owner','admin') WHERE d.id=?`).bind(me.id, c.req.param('id')).first<any>();
+  if (!d || !inScope(c, d.org_id)) throw new HttpError(404, '일보를 찾을 수 없습니다.');
+  await c.env.DB.prepare('INSERT INTO feedback (id,org_id,daily_id,author_id,text,created_at) VALUES (?,?,?,?,?,?)').bind(newId('f_'), d.org_id, d.id, me.id, text, nowIso()).run();
+  await audit(c.env, d.org_id, me.id, 'daily.feedback', d.id);
+  if (d.author_id !== me.id) await later(c, notify(c.env, d.org_id, [], { title: `[피드백] ${d.site}`, body: `${me.name}: ${text.slice(0, 100)}`, url: `/#d-${d.id}`, tag: 'fb-' + d.id }, 'test', `fb:${d.id}:${Date.now()}`, d.author_id));
+  return c.json({ ok: true });
 });
 
 app.patch('/api/dailies/:id', async (c) => {
@@ -1261,16 +1277,19 @@ app.post('/api/dailies/:id/hide', async (c) => {
 app.get('/api/overview', async (c) => {
   const me = c.get('me');
   const today = kstDay();
+  // 대표 보고(level=final): 운영이 확정(승인)한 것만
+  const fin = c.req.query('level') === 'final';
+  const FIN = fin ? " AND d.state='approved'" : '';
   const orgs = (await c.env.DB.prepare(`SELECT o.id, o.name, m.role FROM members m JOIN orgs o ON o.id=m.org_id WHERE m.user_id=? AND m.status='active' AND m.role IN ('owner','admin') ORDER BY o.name`).bind(me.id).all<any>()).results
     .filter((o: any) => inScope(c, o.id));
   const out = [];
   for (const o of orgs) {
     const sites = (await c.env.DB.prepare(`SELECT id, name FROM sites WHERE org_id=? AND state='active' ORDER BY name`).bind(o.id).all<any>()).results;
-    const got = (await c.env.DB.prepare(`SELECT d.id, d.site_id, d.state, d.tags, d.raw, d.updated_at, s.name AS site FROM dailies d JOIN sites s ON s.id=d.site_id WHERE d.org_id=? AND d.day=? AND d.hidden=0`).bind(o.id, today).all<any>()).results;
+    const got = (await c.env.DB.prepare(`SELECT d.id, d.site_id, d.state, d.tags, d.raw, d.updated_at, s.name AS site, u.name AS who FROM dailies d JOIN sites s ON s.id=d.site_id LEFT JOIN users u ON u.id=d.author_id WHERE d.org_id=? AND d.day=? AND d.hidden=0${FIN}`).bind(o.id, today).all<any>()).results;
     // 지난 날짜로 오늘 올라온 안전 건도 대표 한 장에(날짜 보완·늦은 보고)
     // 지난 사고: 사흘 안에 올라오거나 고친 것(금요일 저녁 사고가 월요일 한 장에 남게) + 2주 안 아직 승인 안 된 것
     const since = new Date(Date.now() - 3 * 864e5).toISOString();
-    const lateWhere = `d.org_id=? AND d.day<? AND (d.created_at>=? OR d.updated_at>=? OR (d.state<>'approved' AND d.day>='${addDays(today, -14)}')) AND d.hidden=0 AND d.tags LIKE '%안전%'`;
+    const lateWhere = `d.org_id=? AND d.day<? AND (d.created_at>=? OR d.updated_at>=? OR (d.state<>'approved' AND d.day>='${addDays(today, -14)}')) AND d.hidden=0 AND d.tags LIKE '%안전%'${FIN}`;
     const late = (await c.env.DB.prepare(`SELECT d.id, d.site_id, d.state, d.tags, d.raw, d.day, d.updated_at, s.name || ' (' || substr(d.day,6) || ')' AS site FROM dailies d JOIN sites s ON s.id=d.site_id WHERE ${lateWhere} ORDER BY d.updated_at DESC LIMIT 60`).bind(o.id, today, since, since).all<any>()).results;
     const lateTotal = (await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies d WHERE ${lateWhere}`).bind(o.id, today, since, since).first<any>()).n;
     const active = new Set(sites.map((s: any) => s.id));
@@ -1303,8 +1322,17 @@ app.get('/api/overview', async (c) => {
     const pending = (await c.env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies WHERE org_id=? AND state='pending' AND hidden=0`).bind(o.id).first<any>()).n;
     // 현장 한 줄 판: 현장마다 오늘 일보 여부·안전·요청·확인 대기(문제 있는 현장 먼저, 60곳까지)
     const board = sites.map((s: any) => { const g = got.filter((x: any) => x.site_id === s.id); const t = g.map((x: any) => String(x.tags));
-      return { id: s.id, name: s.name, wrote: g.length > 0, safety: t.filter((x: string) => x.includes('안전')).length + late.filter((x: any) => x.site_id === s.id).length, req: t.filter((x: string) => /요청|부족/.test(x)).length, pending: g.filter((x: any) => x.state === 'pending').length }; })
-      .sort((a: any, b: any) => (b.safety - a.safety) || ((a.wrote ? 1 : 0) - (b.wrote ? 1 : 0)) || (b.req - a.req) || a.name.localeCompare(b.name)).slice(0, 60);
+      const lt = late.filter((x: any) => x.site_id === s.id);
+      const gs = [...g].sort((a: any, b: any) => (b.updated_at > a.updated_at ? 1 : -1));
+      const alarm = [...gs.filter((x: any) => String(x.tags).includes('안전')), ...lt][0] || gs.find((x: any) => /요청|부족/.test(String(x.tags))) || gs.find((x: any) => /지연|날씨/.test(String(x.tags)));
+      // 한 줄: 지연이면 '날씨로 지연 · 어제 일부만 · ' 앞에 붙이고, 오늘 어디서 무엇을(마지막 글 줄)
+      const lastLine = (r: any) => { if (!r) return ''; const ls = String(r.raw).split('\n').filter(Boolean).map((l) => l.replace(/^\[\d{2}:\d{2}\]\s*/, ''));
+        const flag = ls.filter((l) => /^(오늘 진행: (?!정상)|어제 계획: (?!계획대로))/.test(l)).map((l) => l.replace(/^오늘 진행: /, '').replace(/^어제 계획: /, '어제 '));
+        const work = ls.filter((l) => !/^(오늘 진행|어제 계획):/.test(l)).pop() || '';
+        return [...new Set(flag), work].filter(Boolean).join(' · ').slice(0, 80); };
+      return { id: s.id, name: s.name, wrote: g.length > 0, safety: t.filter((x: string) => x.includes('안전')).length + lt.length, req: t.filter((x: string) => /요청|부족/.test(x)).length, delay: t.filter((x: string) => /지연|날씨/.test(x)).length, pending: g.filter((x: any) => x.state === 'pending').length,
+        who: [...new Set(gs.map((x: any) => x.who || ''))].filter(Boolean), dailyId: (alarm || gs[0])?.id || null, line: lastLine(alarm || gs[0]) }; })
+      .sort((a: any, b: any) => (b.safety - a.safety) || ((a.wrote ? 1 : 0) - (b.wrote ? 1 : 0)) || (b.req - a.req) || (b.delay - a.delay) || a.name.localeCompare(b.name)).slice(0, 80);
     out.push({ id: o.id, name: o.name, role: o.role, canDecide: o.role === 'owner', sites: sites.length, wrote: wrote.size,
       missing: sites.filter((s: any) => !wrote.has(s.id)).map((s: any) => s.name), pending, board, signals, decisions, deadlines,
       decisionsTotal: decAll.length, decisionsPending: decAll.filter((d: any) => d.status === 'pending').length, deadlinesTotal: dlAll.length, overdue: overdue.length,

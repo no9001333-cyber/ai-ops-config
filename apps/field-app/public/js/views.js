@@ -1,4 +1,4 @@
-import { $, esc, api, S, toast, route, renderNav, loadMe, logout, STATE, ROLE, V, store, mine, outbox } from './core.js';
+import { $, esc, api, S, toast, route, renderNav, loadMe, logout, STATE, ROLE, V, store, mine, outbox, reportMode } from './core.js';
 import { pushState, pushOn, pushOff, PUSH_TEXT } from './push.js';
 
 // ───────── 일보 목록·상세 ─────────
@@ -24,8 +24,9 @@ export async function viewDaily(id) {
   let d = await api('GET', '/api/dailies/' + id);
   const fo = d.foreign;
   const items = Object.entries(d.summary);
-  V.innerHTML = `<p class="noprint"><a href="#list">← 일보 목록</a></p>
-  ${fo ? `<div class="card note"><b>${esc(fo.org)}</b> 일보입니다(보기만). 승인·반려하려면 <button type="button" id="fgo">${esc(fo.org)}로 바꾸기</button></div>` : ''}
+  const rep = reportMode();
+  V.innerHTML = `<p class="noprint">${rep ? '<a href="#home">← 현장</a> · <a href="#list">기록</a>' : '<a href="#list">← 일보 목록</a>'}</p>
+  ${fo && rep ? `<p class="meta">${esc(fo.org)}</p>` : ''}${fo && !rep ? `<div class="card note"><b>${esc(fo.org)}</b> 일보입니다(보기만). 승인·반려하려면 <button type="button" id="fgo">${esc(fo.org)}로 바꾸기</button></div>` : ''}
   <div class="card">
     <h2 style="margin-top:0">${esc(d.site)} 일보 · ${esc(d.day)}</h2>
     <div class="meta"><span class="tag ${d.state}">${STATE[d.state]}</span>작성 ${esc(d.author)}${d.reviewer ? ` · ${d.state === 'approved' ? '승인' : '처리'} ${esc(d.reviewer)}` : ''}</div>
@@ -36,10 +37,12 @@ export async function viewDaily(id) {
     <h3>원문</h3><p style="white-space:pre-wrap;margin:0">${esc(d.raw)}</p>
     ${d.revisions?.length ? `<details><summary class="meta">고치기 전 원문 ${d.revisions.length}건</summary>${d.revisions.map((v) => `<p class="meta" style="white-space:pre-wrap">${esc(v.savedAt.slice(0, 16).replace('T', ' '))} (${STATE[v.state] || esc(v.state)})\n${esc(v.raw)}</p>`).join('')}</details>` : ''}
     <div id="ph"></div>
+    ${(d.feedback || []).map((f) => `<div class="fb"><b>${esc(f.by || '')}</b> <span class="meta">${esc(String(f.at).slice(5, 16).replace('T', ' '))}</span><div>${esc(f.text)}</div></div>`).join('')}
+    ${d.canFeedback || fo ? `<form id="fbf" class="noprint"><label for="fbt">피드백</label><div class="row"><input id="fbt" maxlength="300" placeholder="한마디 남기면 쓴 사람에게 바로 갑니다"><button class="small main">보내기</button></div></form>` : ''}
     <div class="btns">
       ${d.canEdit ? `<button type="button" class="${d.state === 'returned' ? 'main' : ''}" id="cont">${d.state === 'returned' ? '고쳐서 다시 올리기' : '이어서 쓰기'}</button>` : ''}
-      ${d.canApprove && d.state === 'pending' ? '<button class="go" id="ap">승인</button><button class="stop" id="rt">반려</button>' : ''}
-      ${d.canApprove && d.state !== 'pending' ? '<button id="ro">확인 대기로 되돌리기</button>' : ''}
+      ${d.canApprove && !rep && d.state === 'pending' ? '<button class="go" id="ap">승인</button><button class="stop" id="rt">반려</button>' : ''}
+      ${d.canApprove && !rep && d.state !== 'pending' ? '<button id="ro">확인 대기로 되돌리기</button>' : ''}
       <button id="pr">인쇄·PDF</button>
     </div>
     <p id="st" class="hint"></p>
@@ -50,6 +53,7 @@ export async function viewDaily(id) {
   }).catch(() => {});
   const review = async (action, note = '') => { try { await api('POST', `/api/dailies/${id}/review`, { action, note }); toast(action === 'approve' ? '승인했습니다.' : action === 'return' ? '반려했습니다.' : '되돌렸습니다.'); viewDaily(id); } catch (e) { $('#st').textContent = e.message; } };
   // 이어 쓰기·반려 보완은 그 일보의 날짜로(지난 날 반려도 그날 일보에 붙음)
+  $('#fbf')?.addEventListener('submit', async (e) => { e.preventDefault(); const t = $('#fbt').value.trim(); if (!t) return; try { await api('POST', `/api/dailies/${id}/feedback`, { text: t }); toast('피드백을 남겼습니다.'); viewDaily(id); } catch (er) { toast(er.message); } });
   $('#fgo')?.addEventListener('click', async () => { await api('POST', '/api/me/org', { orgId: fo.orgId }); await loadMe(); route(); });
   $('#cont')?.addEventListener('click', () => { store.set(mine('draft'), { site: d.siteId, day: d.day, raw: '', tags: [] }); location.hash = 'write-' + d.siteId; });
   $('#ap')?.addEventListener('click', () => review('approve'));

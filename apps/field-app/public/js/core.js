@@ -61,15 +61,19 @@ async function resyncPush() {
 
 // ───────── 아래 탭: 역할마다 필요한 것만 ─────────
 const ICON = {
+  report: '<svg viewBox="0 0 24 24"><path d="M4 4h16v16H4zM8 9h8M8 13h8M8 17h5"/></svg>',
   home: '<svg viewBox="0 0 24 24"><path d="M3 12l9-8 9 8M5 10v10h14V10"/></svg>',
   write: '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16zM14 6l4 4"/></svg>',
   inbox: '<svg viewBox="0 0 24 24"><path d="M4 13l3-8h10l3 8v6H4zM4 13h5l1 2h4l1-2h5"/></svg>',
   list: '<svg viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg>',
   admin: '<svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21c1-4 4-6 8-6s7 2 8 6"/></svg>',
 };
+// 보고 화면(소유자 기본): 현장 판·기록 두 개만. 운영 화면은 [운영 화면]으로 따로.
+export const reportMode = () => isAdmin() && store.get(mine('mode'), isOwner() ? 'report' : 'ops') === 'report';
 export function tabsFor() {
   const t = [];
-  if (isOwner()) t.push(['home', '한 장']);
+  if (reportMode()) return [['home', '현장'], ['list', '기록']];
+  if (isAdmin()) t.push(['report', '보고 화면']);
   if (canApproveAny()) t.push(['inbox', '처리함']);
   if (writable().length) t.push(['write', isAdmin() ? '쓰기' : '오늘 일보']);
   t.push(['list', '일보']);
@@ -77,7 +81,7 @@ export function tabsFor() {
   return t;
 }
 export function homeTab() {
-  if (isOwner()) return 'home';
+  if (reportMode()) return 'home';
   if (isAdmin()) return 'inbox';
   if (writable().length) return 'write';
   return 'list';
@@ -113,7 +117,8 @@ export async function route() {
   const h = location.hash.slice(1) || homeTab();
   const [name, ...rest] = h.split('-');
   const arg = rest.join('-');
-  const tab = name === 'd' ? 'list' : name === 'q' ? 'home' : name;
+  if (name === 'ops' || name === 'report') { store.set(mine('mode'), name); location.replace('#' + (name === 'ops' ? (canApproveAny() ? 'inbox' : 'admin') : 'home')); return; }
+  const tab = name === 'd' ? 'list' : name === 'q' || name === 'go' ? 'home' : name;
   renderNav(tab);
   try {
     if (name === 'write') {
@@ -122,7 +127,8 @@ export async function route() {
       if (!pick) return (await load('views')).viewList();
       return pick.mode === 'as' ? (await load('as')).viewAS(pick) : (await load('field')).viewField(pick);
     }
-    if ((name === 'home' || name === 'q') && isOwner()) return (await load('owner')).viewOverview(name === 'q' ? arg : '');
+    if ((name === 'go' || name === 'q') && isAdmin()) return (await load('owner')).viewGo(arg);
+    if (name === 'home' && isAdmin()) return (await load('owner')).viewOverview();
     if (name === 'inbox' && canApproveAny()) return (await load('inbox')).viewInbox();
     if (name === 'd') return (await load('views')).viewDaily(arg);
     if (name === 'admin' && isAdmin()) return (await load('admin')).viewAdmin(arg || 'members');

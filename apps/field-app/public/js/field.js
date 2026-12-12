@@ -9,6 +9,9 @@ export async function viewField(site) {
   let day = draft.site === site.id && draft.day ? draft.day : today();
   let tags = new Set(draft.site === site.id ? draft.tags || [] : []);
   let photos = []; // {blob, url}
+  // 오전 일보 세 가지: 어제 계획대로 됐는지 · 오늘 진행(날씨·돌발) · 오늘 어디서 무엇을(글)
+  let yplan = draft.site === site.id ? draft.yplan || '' : '';
+  let prog = draft.site === site.id ? draft.prog || '' : '';
   store.set(mine('site'), site.id);
 
   V.innerHTML = `
@@ -17,8 +20,11 @@ export async function viewField(site) {
   <div id="todayBox" class="card today"><span class="meta">오늘 일보 불러오는 중…</span></div>
   <form id="f" class="write">
     <div class="dayline"><span id="dayTxt"></span> <button type="button" class="link" id="dayBtn">날짜 바꾸기</button><input type="date" id="day" hidden max="${today()}" min="${addDay(today(), -30)}"></div>
+    <p class="hint due">오전 9시까지 한 번에: 어제 계획 · 오늘 진행 · 오늘 어디서 무엇을</p>
+    <div id="ybox" class="qrow" hidden><span class="ql">어제 계획</span><span class="chips" id="yplan"><button type="button" data-v="계획대로">계획대로</button><button type="button" data-v="일부만">일부만</button><button type="button" data-v="못 함">못 함</button></span><div class="meta" id="yline"></div></div>
+    <div class="qrow"><span class="ql">오늘 진행</span><span class="chips" id="prog"><button type="button" data-v="정상">정상</button><button type="button" data-v="날씨로 지연">날씨로 지연</button><button type="button" data-v="돌발·중지">돌발·중지</button></span></div>
     <div class="inputrow">
-      <textarea id="raw" maxlength="4000" aria-label="오늘 한 일" placeholder="마이크를 누르고 말하세요.&#10;예: 101동 3층 입선 끝, 통신 3명 전기 4명, UTP 2박스 부족, 내일 4층."></textarea>
+      <textarea id="raw" maxlength="4000" aria-label="오늘 어디서 무엇을" placeholder="오늘 어디서 무엇을 하는지 마이크를 누르고 말하세요.&#10;예: 101동 3층 입선, 통신 3명 전기 4명, 필요: UTP 2박스."></textarea>
       <button type="button" id="mic" class="mic" aria-label="말로 입력" aria-pressed="false"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3"/></svg></button>
     </div>
     <div class="row meta"><span id="cnt">0 / 4000</span><button type="button" class="link" id="yday">어제 것 불러오기</button></div>
@@ -35,7 +41,21 @@ export async function viewField(site) {
   api('GET', '/api/board').then((b) => { const r = (b.returned || []); if (r.length) $('#retBox').innerHTML = `<div class="card warn"><b>반려 ${r.length}건 — 눌러서 고쳐 주세요</b>${r.map((x) => `<a class="meta" style="display:block" href="#d-${esc(x.id)}">${esc(x.day.slice(5))} ${esc(x.site)}: ${esc(x.review_note || '')}</a>`).join('')}</div>`; }).catch(() => {});
   const raw = $('#raw'), cnt = $('#cnt');
   raw.value = draft.site === site.id ? draft.raw || '' : '';
-  const save = () => store.set(draftKey, { site: site.id, day, raw: raw.value, tags: [...tags] });
+  const save = () => store.set(draftKey, { site: site.id, day, raw: raw.value, tags: [...tags], yplan, prog });
+  const drawQ = () => {
+    V.querySelectorAll('#yplan [data-v]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.v === yplan));
+    V.querySelectorAll('#prog [data-v]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.v === prog));
+  };
+  $('#yplan').addEventListener('click', (e) => { const b = e.target.closest('[data-v]'); if (!b) return; yplan = yplan === b.dataset.v ? '' : b.dataset.v; drawQ(); save(); });
+  $('#prog').addEventListener('click', (e) => { const b = e.target.closest('[data-v]'); if (!b) return; prog = prog === b.dataset.v ? '' : b.dataset.v; drawQ(); save(); });
+  drawQ();
+  // 어제 일보가 있으면 마지막 줄을 보여 주고 계획대로 됐는지 한 번 누르게
+  const loadYday = () => api('GET', `/api/dailies?mine=1&site=${encodeURIComponent(site.id)}&to=${addDay(day, -1)}&limit=1`).then((r) => {
+    const d = r[0]; if (!d) { $('#ybox').hidden = true; return; }
+    const last = d.raw.split('\n').filter((l) => l && !/^(\[\d{2}:\d{2}\]\s*)?(어제 계획|오늘 진행):/.test(l)).pop() || '';
+    $('#yline').textContent = `${d.day.slice(5)}: ${last.replace(/^\[\d{2}:\d{2}\]\s*/, '').slice(0, 60)}`; $('#ybox').hidden = false;
+  }).catch(() => {});
+  loadYday();
   const drawTags = () => {
     const auto = autoTags(raw.value);
     V.querySelectorAll('.tagrow [data-t]').forEach((b) => { const on = tags.has(b.dataset.t) || auto.includes(b.dataset.t); b.setAttribute('aria-pressed', on); b.title = auto.includes(b.dataset.t) && !tags.has(b.dataset.t) ? '내용을 보고 자동으로 붙었습니다' : ''; });
@@ -46,7 +66,7 @@ export async function viewField(site) {
 
   $('#sites')?.addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) location.hash = '#write-' + b.dataset.s; });
   $('#dayBtn').addEventListener('click', () => { const d = $('#day'); d.hidden = !d.hidden; if (!d.hidden) d.showPicker?.(); });
-  $('#day').addEventListener('change', (e) => { if (e.target.value) { day = e.target.value; drawDay(); save(); loadToday(); } });
+  $('#day').addEventListener('change', (e) => { if (e.target.value) { day = e.target.value; drawDay(); save(); loadToday(); loadYday(); } });
   raw.addEventListener('input', onInput);
   attachMic($('#mic'), raw, onInput);
   V.querySelector('.tagrow').addEventListener('click', (e) => { const b = e.target.closest('[data-t]'); if (!b) return; tags.has(b.dataset.t) ? tags.delete(b.dataset.t) : tags.add(b.dataset.t); drawTags(); save(); });
@@ -88,6 +108,7 @@ export async function viewField(site) {
         ${d.state === 'returned' ? `<p class="warn">반려: ${esc(d.reviewNote)} — 아래에 고칠 내용을 말하고 올리면 다시 확인 요청됩니다.</p>` : ''}
         <div class="lines">${lines.slice(-3).map((l) => `<div>${esc(l)}</div>`).join('')}${lines.length > 3 ? `<a href="#d-${esc(d.id)}" class="meta">전체 보기</a>` : ''}</div>
         ${d.tags.length ? `<div>${d.tags.map((t) => `<span class="tag ${t === '안전' ? 'hot' : 'pending'}">${esc(t)}</span>`).join('')}</div>` : ''}`;
+      api('GET', `/api/dailies/${d.id}`).then((x) => { const f = (x.feedback || []).slice(-2); if (f.length) box.insertAdjacentHTML('beforeend', f.map((y) => `<div class="fb"><b>${esc(y.by || '')}</b> ${esc(y.text)}</div>`).join('')); }).catch(() => {});
     } catch { box.innerHTML = kept + '<span class="meta">연결이 없어 오늘 올린 것을 못 불러왔습니다. 써서 올리면 휴대폰에 보관했다가 보냅니다.</span>'; }
   }
   loadToday();
@@ -95,9 +116,11 @@ export async function viewField(site) {
   const showWarn = (html) => { const w = $('#warn'); w.innerHTML = html; w.hidden = false; };
   $('#f').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const text = raw.value.trim();
+    const typed = raw.value.trim();
+    const text = [yplan ? `어제 계획: ${yplan}` : '', prog ? `오늘 진행: ${prog}` : '', typed].filter(Boolean).join('\n');
     if (!text && !photos.length) { raw.focus(); return toast('말하거나 적거나 사진을 넣어 주세요.'); }
-    const hits = findSensitiveDetail(text);
+    const sendTags = new Set(tags); if ((yplan && yplan !== '계획대로') || (prog && prog !== '정상')) sendTags.add('지연');
+    const hits = findSensitiveDetail(typed);
     if (hits.length) {
       showWarn(`넣을 수 없는 정보가 있습니다: <b>${hits.map((h) => esc(h.text)).join(', ')}</b> (${esc([...new Set(hits.map((h) => h.label))].join(', '))})
         <div class="btns"><button type="button" id="mask" class="small">그 부분 가리고 올리기</button></div>`);
@@ -108,7 +131,7 @@ export async function viewField(site) {
     try {
       let phone = 0, server = 0;
       if (text) {
-        const r = await sendOrKeep('daily', { siteId: site.id, day, raw: text, tags: [...tags], clientId: uid() });
+        const r = await sendOrKeep('daily', { siteId: site.id, day, raw: text, tags: [...sendTags], clientId: uid() });
         r.saved === 'phone' ? phone++ : server++;
       }
       for (const p of photos) {
@@ -116,7 +139,7 @@ export async function viewField(site) {
         r.saved === 'phone' ? phone++ : server++;
         URL.revokeObjectURL(p.url);
       }
-      photos = []; drawThumbs(); raw.value = ''; tags.clear(); onInput(); store.set(draftKey, {});
+      photos = []; drawThumbs(); raw.value = ''; tags.clear(); yplan = ''; prog = ''; drawQ(); onInput(); store.set(draftKey, {});
       if (day !== today()) { day = today(); drawDay(); loadToday(); } // 지난 날 보완 뒤에는 오늘로 돌아옴
       $('#st').textContent = '';
       toast(phone ? '연결이 없어 휴대폰에 보관했습니다. 연결되면 저절로 보냅니다.' : '올렸습니다. 더 할 말이 있으면 또 올리면 이어 붙습니다.');

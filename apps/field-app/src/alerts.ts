@@ -4,7 +4,7 @@ import type { Env, Role } from './util';
 import { kstDay, kstTime, addDays, nowIso } from './util';
 import { sendPush, type PushMessage } from './push';
 
-export type AlertKind = 'safety' | 'decision' | 'deadline' | 'anomaly' | 'summary' | 'test';
+export type AlertKind = 'safety' | 'decision' | 'deadline' | 'anomaly' | 'summary' | 'remind' | 'test';
 const DAILY_CAP = 3;
 
 function quiet(now = new Date()): boolean {
@@ -26,8 +26,8 @@ export async function notify(env: Env, orgId: string, roles: Role[], msg: PushMe
   for (const u of users) {
     const k = `${key}:${u.user_id}`;
     if (await env.DB.prepare('SELECT 1 FROM alerts_sent WHERE key=?').bind(k).first()) continue;
-    if (!urgent && kind !== 'summary') {
-      const n = await env.DB.prepare(`SELECT COUNT(*) AS n FROM alerts_sent WHERE user_id=? AND day=? AND kind NOT IN ('safety','summary','test','decision')`).bind(u.user_id, day).first<any>();
+    if (!urgent && kind !== 'summary' && kind !== 'remind') {
+      const n = await env.DB.prepare(`SELECT COUNT(*) AS n FROM alerts_sent WHERE user_id=? AND day=? AND kind NOT IN ('safety','summary','test','decision','remind')`).bind(u.user_id, day).first<any>();
       if (n.n >= DAILY_CAP) continue;
     }
     // 회사에 묶인 구독은 그 회사 알림만, 로그인 끊긴 회사(skip_orgs)는 빼고
@@ -83,12 +83,73 @@ export async function summaryAlerts(env: Env) {
     if (dec?.n) parts.push(`결정 대기 ${dec.n}`);
     if (dec?.h) parts.push(`보류 ${dec.h}`);
     if (missing.length) parts.push(`안 들어온 현장: ${missing.slice(0, 3).join(', ')}${missing.length > 3 ? ` 외 ${missing.length - 3}` : ''}`);
-    await notify(env, o.id, ['owner'], { title: `[오늘 요약] ${o.name}`, body: parts.join(' · '), url: '/#home', tag: 'sum-' + o.id }, 'summary', `sum:${o.id}:${day}`);
+    await notify(env, o.id, await opsRoles(env, o.id), { title: `[책임자 보고] ${o.name}`, body: parts.join(' · '), url: '/#home', tag: 'sum-' + o.id }, 'summary', `sum:${o.id}:${day}`);
   }
 }
 
-/** Workers 예약 실행. 23:00 UTC = 한국 08:00 마감, 09:30 UTC = 한국 18:30 요약 */
-export async function scheduled(event: { cron: string }, env: Env, ctx?: { waitUntil(p: Promise<unknown>): void }) {
-  const job = event.cron.startsWith('30 9') ? summaryAlerts(env) : deadlineAlerts(env);
+// ───────── 하루 시각표(한국 시각) — 일보는 오전에 끝낸다. 오후 입력은 미흡분 보완(예외)일 뿐 ─────────
+// 08:30 현장 미작성 독촉 → 09:00 현장 마감 → 09:30 현장 2차 독촉·운영 확인 독촉 → 10:00 운영 확정·책임자 보고 → 10:30 대표 보고(오늘 확정분·결정 대기·마감)
+export const SCHEDULE = { fieldRemind: '08:30', fieldClose: '09:00', fieldLate: '09:30', opsRemind: '09:30', opsClose: '10:00', lead: '10:00', ceo: '10:30' };
+
+/** 운영(관리자)에게: 관리자가 없는 회사는 소유자에게 */
+async function opsRoles(env: Env, orgId: string): Promise<Role[]> {
+  const a = await env.DB.prepare(`SELECT 1 FROM members WHERE org_id=? AND status='active' AND role='admin'`).bind(orgId).first();
+  return a ? ['admin'] : ['owner'];
+}
+
+/** 08:30·09:30 현장 독촉: 진행 현장에 배정된 직원 중 오늘 아무 일보도 안 쓴 사람에게 */
+export async function fieldRemind(env: Env, late = false) {
+  const day = kstDay();
+  const rows = (await env.DB.prepare(`SELECT DISTINCT s.org_id, sm.user_id FROM site_members sm JOIN sites s ON s.id=sm.site_id
+      JOIN members m ON m.org_id=s.org_id AND m.user_id=sm.user_id AND m.status='active' AND m.role='member'
+    WHERE s.state='active' AND NOT EXISTS (SELECT 1 FROM dailies d WHERE d.org_id=s.org_id AND d.author_id=sm.user_id AND d.day=? AND d.hidden=0)`).bind(day).all<any>()).results;
+  for (const r of rows) await notify(env, r.org_id, [], late
+    ? { title: '[마감 지남] 오늘 일보', body: `${SCHEDULE.fieldClose} 마감이 지났습니다. 어제 계획·오늘 진행만 눌러도 됩니다.`, url: '/#write', tag: 'remind-field', urgent: true }
+    : { title: '오늘 일보 아직 안 올라왔습니다', body: `${SCHEDULE.fieldClose}까지: 어제 계획대로? 오늘 진행? 오늘 어디서 무엇을?`, url: '/#write', tag: 'remind-field' }, 'remind', `rf:${r.org_id}:${day}:${late ? 2 : 1}`, r.user_id);
+}
+
+/** 09:30 운영 독촉: 확인 안 한 일보·안 들어온 현장 */
+export async function opsRemind(env: Env) {
+  const day = kstDay();
+  const orgs = (await env.DB.prepare('SELECT id, name FROM orgs').all<any>()).results;
+  for (const o of orgs) {
+    const pending = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies WHERE org_id=? AND day<=? AND state='pending' AND hidden=0`).bind(o.id, day).first<any>()).n;
+    const miss = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM sites s WHERE s.org_id=? AND s.state='active' AND NOT EXISTS (SELECT 1 FROM dailies d WHERE d.site_id=s.id AND d.day=? AND d.hidden=0)`).bind(o.id, day).first<any>()).n;
+    if (!pending && !miss) continue;
+    const parts = [pending ? `확인 안 한 일보 ${pending}건` : '', miss ? `안 들어온 현장 ${miss}곳` : ''].filter(Boolean).join(' · ');
+    await notify(env, o.id, await opsRoles(env, o.id), { title: `[운영 확정 ${SCHEDULE.opsClose}까지] ${o.name}`, body: `${parts} · 대표 보고 ${SCHEDULE.ceo}`, url: '/#inbox', tag: 'remind-ops-' + o.id }, 'remind', `ro:${o.id}:${day}`);
+  }
+}
+
+/** 10:30 대표 보고: 오늘 오전 운영이 확정한 것만 + 지연 현장 + 결정 대기 */
+export async function ceoReport(env: Env) {
+  const day = kstDay();
+  const orgs = (await env.DB.prepare('SELECT id, name FROM orgs').all<any>()).results;
+  for (const o of orgs) {
+    const sites = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM sites WHERE org_id=? AND state='active'`).bind(o.id).first<any>()).n;
+    if (!sites) continue;
+    const ok = await env.DB.prepare(`SELECT COUNT(DISTINCT site_id) AS s, SUM(tags LIKE '%안전%') AS safe, COUNT(DISTINCT CASE WHEN tags LIKE '%지연%' OR tags LIKE '%날씨%' THEN site_id END) AS late FROM dailies WHERE org_id=? AND day=? AND state='approved' AND hidden=0`).bind(o.id, day).first<any>();
+    const left = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM dailies WHERE org_id=? AND day<=? AND state='pending' AND hidden=0`).bind(o.id, day).first<any>()).n;
+    const dec = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM decisions WHERE org_id=? AND status='pending'`).bind(o.id).first<any>()).n;
+    const parts = [`오늘 확정 ${ok?.s || 0}/${sites}개 현장`];
+    if (ok?.late) parts.push(`지연 ${ok.late}곳`);
+    if (ok?.safe) parts.push(`안전 ${ok.safe}건(조치 확인됨)`);
+    if (dec) parts.push(`결정 기다림 ${dec}건`);
+    if (left) parts.push(`운영 확인 중 ${left}건`);
+    await notify(env, o.id, ['owner'], { title: `[아침 보고] ${o.name}`, body: parts.join(' · '), url: '/#home', tag: 'ceo-' + o.id }, 'summary', `ceo:${o.id}:${day}`);
+  }
+}
+
+/** Workers 예약 실행: 30분마다 한 번 깨어나 한국 시각표에 맞는 일만 한다(예약 슬롯 1개만 씀). */
+export async function scheduled(event: { cron: string; scheduledTime?: number }, env: Env, ctx?: { waitUntil(p: Promise<unknown>): void }) {
+  const t = kstTime(new Date(event.scheduledTime || Date.now())).slice(0, 5);
+  const S = SCHEDULE;
+  const job = (async () => {
+    if (t === S.fieldRemind) await fieldRemind(env);
+    if (t === S.fieldLate) await fieldRemind(env, true);
+    if (t === S.opsRemind) await opsRemind(env);
+    if (t === S.lead) await summaryAlerts(env);
+    if (t === S.ceo) { await ceoReport(env); await deadlineAlerts(env); }
+  })();
   if (ctx) ctx.waitUntil(job); else await job;
 }

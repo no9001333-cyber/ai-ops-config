@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { app } from '../src/index';
 import { makeD1 } from './d1shim';
 import { kstDay, addDays } from '../src/util';
-import { notify, summaryAlerts } from '../src/alerts';
+import { notify, summaryAlerts, ceoReport, opsRemind, scheduled } from '../src/alerts';
 import { makeVapidKeys } from '../src/push';
 
 const TODAY = kstDay();
@@ -213,6 +213,17 @@ describe('알림 규칙', () => {
     const h = Number(new Date(Date.now() + 9 * 3600e3).toISOString().slice(11, 13));
     await summaryAlerts(env);
     expect(calls.length).toBe(h >= 21 || h < 7 ? 0 : 1);
+  });
+  it('아침 대표 보고·운영 독촉(관리자 없으면 소유자)·시각표 밖에는 아무것도 안 보냄', async () => {
+    const { calls } = await withSub();
+    const h = Number(new Date(Date.now() + 9 * 3600e3).toISOString().slice(11, 13));
+    const day = h >= 21 || h < 7;
+    await ceoReport(env);
+    expect(calls.length).toBe(day ? 0 : 1);
+    await scheduled({ cron: '*/30 * * * *', scheduledTime: Date.parse('2026-12-12T03:10:00Z') }, env); // 한국 12:10 → 할 일 없음
+    expect(calls.length).toBe(day ? 0 : 1);
+    await opsRemind(env);
+    expect(calls.length).toBe(day ? 0 : 2);
   });
 });
 
@@ -855,6 +866,11 @@ describe('세정 베타 보완: 결정권·팀 승인', () => {
     expect((await w.call('POST', '/api/dailies', { siteId: s1, day: addDays(TODAY, -1), raw: '어제 사다리에서 떨어져 발목 다침' })).status).toBe(200);
     const ov = (await owner.call('GET', '/api/overview')).data.orgs.find((o: any) => o.id === A);
     expect(ov.board.find((b: any) => b.id === s1).safety).toBeGreaterThan(0);
+    // 책임자 피드백 → 쓴 사람 화면에 보임, 직원은 못 남김
+    const did = (await w.call('GET', `/api/dailies?mine=1&site=${s1}&limit=1`)).data[0].id;
+    expect((await owner.call('POST', `/api/dailies/${did}/feedback`, { text: '발목 상태 내일 다시 알려 주세요' })).status).toBe(200);
+    expect((await w.call('GET', `/api/dailies/${did}`)).data.feedback[0].text).toContain('발목');
+    expect((await w.call('POST', `/api/dailies/${did}/feedback`, { text: '네' })).status).toBe(404);
     for (const t of ['현관 비번 2026-12-14', '도어 비번 12/15', '현관 번호 12월 14일로 바꿈', '외국인 등록 1990.05.15-5234567', 'door 2580', '공동현관 ⑫⑭', '창고 키박스 6에 2에 9에 1', '옮기기 코드 AB12-CD34 보냄', '노조 지회장이라 회의 빠짐', '생년 1990.12.14'])
       expect(findSensitive(t).length, t).toBeGreaterThan(0);
     for (const t of ['새솔 103동 공동현관 / 결과 재방문 2026-12-14 / 리더기 부품 주문', '현관문 3.5m 몰딩', '출입구 CCTV 2026-12-16 설치 예정'])
