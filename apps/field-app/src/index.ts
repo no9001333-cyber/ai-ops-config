@@ -451,7 +451,7 @@ app.get('/api/sites', async (c) => {
   const out = rows.map((s) => {
     const canSee = admin || s.mine > 0;
     return {
-      id: s.id, name: s.name, biz: s.biz, state: s.state, kindId: s.kind_id, kindName: s.kind_name,
+      id: s.id, name: s.name, biz: s.biz, state: s.state, kindId: s.kind_id, kindName: s.kind_name, quick: !!s.quick,
       items: parseJson(s.items, []), checks: parseJson(s.checks, []),
       canSee, canWrite: s.state !== 'closed' && (admin || (m.role === 'member' && s.mine > 0)), mode: s.kind_mode || 'daily', guide: s.guide || '',
       canApprove: admin || !!s.my_approve,
@@ -489,7 +489,8 @@ app.patch('/api/sites/:id', async (c) => {
   }
   const biz = b.biz !== undefined ? str(b.biz, 40, '사업', false) : site.biz;
   if (findSensitive(name, biz).length) throw new HttpError(422, '현장 이름·사업에 넣을 수 없는 정보가 있습니다.');
-  await c.env.DB.prepare('UPDATE sites SET name=?, state=?, kind_id=?, biz=? WHERE id=?').bind(name, state, kindId, biz, site.id).run();
+  const quick = typeof b.quick === 'boolean' ? (b.quick ? 1 : 0) : site.quick || 0; // 행사 현장(1~3일): 소장 확정 = 최종
+  await c.env.DB.prepare('UPDATE sites SET name=?, state=?, kind_id=?, biz=?, quick=? WHERE id=?').bind(name, state, kindId, biz, quick, site.id).run();
   await audit(c.env, m.orgId, c.get('me').id, 'site.update', site.id, `${name} ${state}`);
   return c.json({ ok: true });
 });
@@ -1147,11 +1148,16 @@ app.post('/api/site/:id/report', async (c) => {
     await c.env.DB.prepare('INSERT INTO site_report_revisions (report_id,raw,state,saved_by,saved_at) VALUES (?,?,?,?,?)').bind(cur.id, cur.raw, cur.state, me.id, t).run();
     await c.env.DB.prepare(`UPDATE site_reports SET raw=?, people=?, tags=?, state='confirmed', boss_id=?, updated_at=? WHERE id=?`).bind(rawOut, people, [...tags].join(','), me.id, t, cur.id).run();
   } else await c.env.DB.prepare(`INSERT INTO site_reports (id,org_id,site_id,day,raw,people,tags,state,boss_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'confirmed',?,?,?)`).bind(newId('sr_'), m.orgId, site.id, day, rawOut, people, [...tags].join(','), me.id, t, t).run();
+  // 행사 현장(quick): 소장 확정이 최종 — 운영 확정 단계 없이 바로 대표 보고로(그날 반 일보도 확정)
+  if (site.quick) {
+    await c.env.DB.prepare(`UPDATE site_reports SET state='approved', reviewer_id=?, review_note='행사 현장: 소장 확정=최종', updated_at=? WHERE site_id=? AND day=?`).bind(me.id, t, site.id, day).run();
+    await c.env.DB.prepare(`UPDATE dailies SET state='approved', reviewer_id=?, reviewed_at=?, updated_at=? WHERE org_id=? AND site_id=? AND day=? AND state='pending' AND hidden=0`).bind(me.id, t, t, m.orgId, site.id, day).run();
+  }
   await audit(c.env, m.orgId, me.id, 'site.report', site.id, day);
   // 소장(또는 운영 대신 확정)이 1장에만 적은 사고도 바로 위로(반 일보에 없던 사고)
   const own = flagLines(raw).filter((l) => autoTags(l).includes('안전') && !safeDs.some((d: any) => String(d.raw).includes(l)));
   if (own.length) await later(c, notify(c.env, m.orgId, ['owner', 'ops'], { title: `[안전] ${site.name} 현장 일보`, body: own.join(' / ').slice(0, 120), url: `/#site-${site.id}`, tag: 'srsafe-' + site.id, urgent: true }, 'safety', `srsafe:${site.id}:${day}:${own.join('').length}`));
-  return c.json({ ok: true, kept: keep.length });
+  return c.json({ ok: true, kept: keep.length, final: !!site.quick });
 });
 
 app.get('/api/site-reports', async (c) => {

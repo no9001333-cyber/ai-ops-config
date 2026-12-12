@@ -1099,4 +1099,14 @@ describe('세정 19차: 운영 개별 허가·사고 원문·소장 부재·1인
     expect((await as.call('GET', `/api/site/${sa}/workers`)).status).toBe(200);
     expect((await as.call('POST', `/api/site/${sa}/workers`, { name: '김측량', certNo: 'EDU-2026-0001', consent: true, siteEdu: true })).status).toBe(200);
   });
+  it('행사 현장(1~3일)은 소장 확정이 최종', async () => {
+    const { owner, s1 } = await setup('행사');
+    const boss = await invite(owner, 'sojang@co.kr', 'member', [s1]);
+    const bossId = (await boss.call('GET', '/api/me')).data.me.id;
+    await owner.call('PATCH', `/api/sites/${s1}/members/${bossId}`, { canApprove: true });
+    expect((await owner.call('PATCH', `/api/sites/${s1}`, { quick: true })).status).toBe(200);
+    const r = (await boss.call('POST', `/api/site/${s1}/report`, { raw: '부스 설치 완료', people: 5 })).data;
+    expect(r.final).toBe(true);
+    expect((await owner.call('GET', '/api/site-reports?state=approved')).data.length).toBe(1);
+  });
 });

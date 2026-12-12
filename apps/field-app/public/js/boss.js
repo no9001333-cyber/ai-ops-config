@@ -48,7 +48,7 @@ export async function viewSite(siteId) {
     if (!raw) return toast('현장 일보가 비어 있습니다.');
     const hits = findSensitiveDetail(raw);
     if (hits.length) return toast(`넣을 수 없는 정보: ${hits.map((h) => h.text).join(', ')}`);
-    try { const r = await api('POST', `/api/site/${encodeURIComponent(siteId)}/report`, { raw, people: Number($('#rppl').value) || 0, day: t.day }); toast(r.kept ? `확정했습니다. 사고 원문 ${r.kept}줄은 그대로 붙였습니다.` : '확정했습니다. 운영이 확인하면 위로 올라갑니다.'); viewSite(siteId); }
+    try { const r = await api('POST', `/api/site/${encodeURIComponent(siteId)}/report`, { raw, people: Number($('#rppl').value) || 0, day: t.day }); toast((r.kept ? `사고 원문 ${r.kept}줄은 그대로 붙였습니다. ` : '') + (r.final ? '확정했습니다. 행사 현장이라 바로 대표 보고에 들어갑니다.' : '확정했습니다. 운영이 확인하면 위로 올라갑니다.')); viewSite(siteId); }
     catch (e) { toast(e.message); }
   });
   V.querySelectorAll('[data-o]').forEach((el) => el.addEventListener('click', async (e) => {
